@@ -15,12 +15,19 @@ services:
     cap_drop:
       - ALL
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${TRACESHARK_PORT:-9740}:${TRACESHARK_PORT:-9740}"
     environment:
-      TRACESHARK_BIND: "0.0.0.0:8080"
+      TRACESHARK_HOST: "0.0.0.0"
+      TRACESHARK_PORT: "${TRACESHARK_PORT:-9740}"
       TRACESHARK_DATA_DIR: "/data"
       # Set a strong random token in production via .env or secret manager:
       # TRACESHARK_API_TOKEN: "${TRACESHARK_API_TOKEN}"
+      # Optional PII redaction in addition to API key / secret redaction:
+      TRACESHARK_REDACT_PII: "${TRACESHARK_REDACT_PII:-false}"
+      # Optional remote S3/MinIO archival or remote collector mirror sync:
+      # TRACESHARK_S3_ENDPOINT: "${TRACESHARK_S3_ENDPOINT}"
+      # TRACESHARK_S3_BUCKET: "${TRACESHARK_S3_BUCKET}"
+      # TRACESHARK_S3_AUTO_PUSH_SECS: "30"
       TRACESHARK_SEED_DEMO: "${TRACESHARK_SEED_DEMO:-true}"
       RUST_LOG: "traceshark=info"
     volumes:

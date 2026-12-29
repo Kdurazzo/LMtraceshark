@@ -13,9 +13,9 @@ spec:
   ingress:
     - ports:
         - protocol: TCP
-          port: 8080
+          port: 9740
   egress:
-    # DNS resolution + HTTPS egress to upstream LLM APIs (when reverse proxy tap is enabled)
+    # DNS resolution + HTTPS egress to upstream LLM APIs and remote S3 storage
     - ports:
         - protocol: UDP
           port: 53

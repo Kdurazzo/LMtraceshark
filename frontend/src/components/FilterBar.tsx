@@ -45,7 +45,6 @@ export function FilterBar({
   const [acIndex, setAcIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Live Wireshark-style syntax validation on keystroke
   useEffect(() => {
     const trimmed = value.trim();
     if (!trimmed) {
@@ -61,7 +60,6 @@ export function FilterBar({
     return () => clearTimeout(timer);
   }, [value]);
 
-  // Compute current token being typed for autocomplete
   const currentWord = useMemo(() => {
     const parts = value.split(/[\s()!&|{}]+/);
     return (parts[parts.length - 1] ?? "").toLowerCase();
@@ -188,6 +186,26 @@ export function FilterBar({
             Clear
           </button>
         )}
+
+        <button
+          id="btn-export-tslog"
+          className="btn"
+          onClick={() => api.downloadExport(appliedFilter, "ndjson").catch(() => {})}
+          disabled={matchedCount === 0}
+          title="Export matching sealed frames as NDJSON (.tslog) with cryptographic envelopes"
+        >
+          Export .tslog
+        </button>
+
+        <button
+          id="btn-export-csv"
+          className="btn"
+          onClick={() => api.downloadExport(appliedFilter, "csv").catch(() => {})}
+          disabled={matchedCount === 0}
+          title="Export matching frames summary as CSV"
+        >
+          CSV
+        </button>
 
         <span className="filter-metrics">
           {matchedCount} / {scannedCount} frames ({evalUs} µs)

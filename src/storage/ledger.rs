@@ -1,9 +1,7 @@
 // Copyright 2026 TraceShark Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::model::{
-    LedgerVerificationReport, SealedRecord, TraceFrame, VerificationFailure,
-};
+use crate::model::{LedgerVerificationReport, SealedRecord, TraceFrame, VerificationFailure};
 use crate::security::crypto::{verify_record, CryptoError, LedgerSigner, GENESIS_HASH};
 use chrono::Utc;
 use std::fs::{self, File, OpenOptions};
@@ -24,11 +22,16 @@ pub enum LedgerError {
     Json(#[from] serde_json::Error),
     #[error("Ledger crypto error: {0}")]
     Crypto(#[from] CryptoError),
+    #[error("Remote record failed cryptographic verification: {0}")]
+    RemoteVerificationFailed(String),
+    #[error("Invalid ledger segment filename: {0}")]
+    InvalidSegmentName(String),
     #[error("Ledger lock poisoned")]
     LockPoisoned,
 }
 
-struct LedgerHead {
+struct LedgerState {
+    signer: LedgerSigner,
     seq: u64,
     hash: String,
     current_segment_num: u32,
@@ -40,47 +43,22 @@ struct LedgerHead {
 /// Once a record is sealed and fsynced into a `.tslog` segment, it is never mutated or deleted.
 pub struct ImmutableLedger {
     dir: PathBuf,
-    signer: LedgerSigner,
-    head: Mutex<LedgerHead>,
+    key_dir: PathBuf,
+    state: Mutex<LedgerState>,
 }
 
 impl ImmutableLedger {
-    pub fn open(dir: &Path, signer: LedgerSigner) -> Result<Self, LedgerError> {
+    pub fn open(dir: &Path, key_dir: &Path, signer: LedgerSigner) -> Result<Self, LedgerError> {
         fs::create_dir_all(dir)?;
+        fs::create_dir_all(key_dir)?;
 
-        let segments = list_segments(dir)?;
-        let mut seq = 0u64;
-        let mut hash = GENESIS_HASH.to_string();
-        let mut current_segment_num = 1u32;
-        let mut current_segment_bytes = 0u64;
-
-        if let Some((last_num, last_path)) = segments.last() {
-            current_segment_num = *last_num;
-            current_segment_bytes = fs::metadata(last_path)?.len();
-            // Recover head seq & hash from the last non-empty record across segments.
-            for (_, path) in segments.iter().rev() {
-                let file = File::open(path)?;
-                let reader = BufReader::new(file);
-                let mut last_line: Option<String> = None;
-                for line in reader.lines() {
-                    let l = line?;
-                    if !l.trim().is_empty() {
-                        last_line = Some(l);
-                    }
-                }
-                if let Some(raw) = last_line {
-                    let rec: SealedRecord = serde_json::from_str(&raw)?;
-                    seq = rec.seq;
-                    hash = rec.record_hash;
-                    break;
-                }
-            }
-        }
+        let (seq, hash, current_segment_num, current_segment_bytes) = scan_head(dir)?;
 
         Ok(Self {
             dir: dir.to_path_buf(),
-            signer,
-            head: Mutex::new(LedgerHead {
+            key_dir: key_dir.to_path_buf(),
+            state: Mutex::new(LedgerState {
+                signer,
                 seq,
                 hash,
                 current_segment_num,
@@ -89,62 +67,124 @@ impl ImmutableLedger {
         })
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.signer.is_read_only())
+            .unwrap_or(true)
+    }
+
     pub fn head_seq(&self) -> u64 {
-        self.head.lock().map(|h| h.seq).unwrap_or(0)
+        self.state.lock().map(|h| h.seq).unwrap_or(0)
     }
 
     pub fn head_hash(&self) -> String {
-        self.head
+        self.state
             .lock()
             .map(|h| h.hash.clone())
             .unwrap_or_else(|_| GENESIS_HASH.to_string())
     }
 
     pub fn signer_key_id(&self) -> String {
-        self.signer.key_id().to_string()
+        self.state
+            .lock()
+            .map(|s| s.signer.key_id().to_string())
+            .unwrap_or_default()
     }
 
     pub fn public_key_hex(&self) -> String {
-        self.signer.public_key_hex()
+        self.state
+            .lock()
+            .map(|s| s.signer.public_key_hex())
+            .unwrap_or_default()
     }
 
-    /// Seal and durably append a TraceFrame to the active immutable segment.
-    pub fn append(&self, frame: TraceFrame) -> Result<SealedRecord, LedgerError> {
-        let mut head = self.head.lock().map_err(|_| LedgerError::LockPoisoned)?;
+    /// List all immutable segment files `(filename, path)` in ascending order.
+    pub fn segment_files(&self) -> Result<Vec<(String, PathBuf)>, LedgerError> {
+        let _guard = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let segs = list_segments(&self.dir)?;
+        Ok(segs
+            .into_iter()
+            .map(|(n, p)| (format!("segment-{:06}.tslog", n), p))
+            .collect())
+    }
 
-        let next_seq = head.seq + 1;
-        let sealed = self.signer.seal(next_seq, &head.hash, frame)?;
-        let mut encoded = serde_json::to_string(&sealed)?;
-        encoded.push('\n');
-        let bytes = encoded.as_bytes();
+    /// Pin a remote Ed25519 verifying key when initializing a local mirror of a remote ledger.
+    ///
+    /// Security rule: if the local ledger already contains records signed by a different key,
+    /// switching keys is refused to prevent key-substitution attacks!
+    pub fn pin_remote_public_key(&self, public_key_hex: &str) -> Result<(), LedgerError> {
+        let mut st = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let remote_verifier = LedgerSigner::from_public_hex(public_key_hex)?;
 
-        if head.current_segment_bytes + (bytes.len() as u64) > MAX_SEGMENT_BYTES
-            && head.current_segment_bytes > 0
-        {
-            head.current_segment_num += 1;
-            head.current_segment_bytes = 0;
+        if st.seq > 0 && st.signer.public_key_hex() != remote_verifier.public_key_hex() {
+            return Err(LedgerError::RemoteVerificationFailed(format!(
+                "key mismatch: local ledger already anchored to key {}, refusing remote key {}",
+                st.signer.key_id(),
+                remote_verifier.key_id()
+            )));
         }
 
-        let seg_path = segment_path(&self.dir, head.current_segment_num);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&seg_path)?;
+        if st.signer.public_key_hex() != remote_verifier.public_key_hex() {
+            let pub_path = self.key_dir.join("ledger.key.pub");
+            fs::write(&pub_path, format!("{}\n", remote_verifier.public_key_hex()))?;
+            st.signer = remote_verifier;
+        }
+        Ok(())
+    }
 
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_data()?;
+    /// Seal and durably append a locally captured TraceFrame to the active immutable segment.
+    pub fn append(&self, frame: TraceFrame) -> Result<SealedRecord, LedgerError> {
+        let mut st = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
 
-        head.seq = next_seq;
-        head.hash = sealed.record_hash.clone();
-        head.current_segment_bytes += bytes.len() as u64;
-
+        let next_seq = st.seq + 1;
+        let sealed = st.signer.seal(next_seq, &st.hash, frame)?;
+        write_record_locked(&self.dir, &mut st, &sealed)?;
         Ok(sealed)
     }
 
-    /// Stream all records starting from `min_seq` inclusive in strict ledger order.
-    pub fn read_from_seq(&self, min_seq: u64) -> Result<Vec<SealedRecord>, LedgerError> {
-        let _guard = self.head.lock().map_err(|_| LedgerError::LockPoisoned)?;
+    /// Cryptographically verify an externally sealed record (replicated from a remote collector)
+    /// against the pinned Ed25519 public key and local hash chain BEFORE durably appending it.
+    pub fn append_verified_remote(&self, record: SealedRecord) -> Result<SealedRecord, LedgerError> {
+        let mut st = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let expected_seq = st.seq + 1;
+        let vk = st.signer.verifying_key();
+
+        verify_record(&record, expected_seq, &st.hash, &vk)
+            .map_err(LedgerError::RemoteVerificationFailed)?;
+
+        write_record_locked(&self.dir, &mut st, &record)?;
+        Ok(record)
+    }
+
+    /// Install a verified remote `.tslog` segment downloaded from remote S3 object storage
+    /// (enforcing strict segment filename validation and rescanning the ledger head).
+    pub fn install_remote_segment(&self, filename: &str, bytes: &[u8]) -> Result<(), LedgerError> {
+        if !is_valid_segment_name(filename) {
+            return Err(LedgerError::InvalidSegmentName(filename.to_string()));
+        }
+        let mut st = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let target = self.dir.join(filename);
+        let tmp = self.dir.join(format!(".{}.tmp", filename));
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(bytes)?;
+            f.flush()?;
+            f.sync_data()?;
+        }
+        fs::rename(&tmp, &target)?;
+
+        let (seq, hash, seg_num, seg_bytes) = scan_head(&self.dir)?;
+        st.seq = seq;
+        st.hash = hash;
+        st.current_segment_num = seg_num;
+        st.current_segment_bytes = seg_bytes;
+        Ok(())
+    }
+
+    /// Stream records starting from `min_seq` inclusive in strict ledger order (with optional limit).
+    pub fn read_range(&self, min_seq: u64, limit: Option<usize>) -> Result<Vec<SealedRecord>, LedgerError> {
+        let _guard = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let mut out = Vec::new();
         for (_, path) in list_segments(&self.dir)? {
             let file = File::open(&path)?;
@@ -157,17 +197,26 @@ impl ImmutableLedger {
                 let rec: SealedRecord = serde_json::from_str(&l)?;
                 if rec.seq >= min_seq {
                     out.push(rec);
+                    if let Some(max) = limit {
+                        if out.len() >= max {
+                            return Ok(out);
+                        }
+                    }
                 }
             }
         }
         Ok(out)
     }
 
+    pub fn read_from_seq(&self, min_seq: u64) -> Result<Vec<SealedRecord>, LedgerError> {
+        self.read_range(min_seq, None)
+    }
+
     /// Cryptographically verify every record across all immutable segments from genesis to head.
     pub fn verify_all(&self) -> Result<LedgerVerificationReport, LedgerError> {
         let started = Instant::now();
-        let _guard = self.head.lock().map_err(|_| LedgerError::LockPoisoned)?;
-        let vk = self.signer.verifying_key();
+        let st = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let vk = st.signer.verifying_key();
 
         let mut expected_seq = 1u64;
         let mut expected_prev = GENESIS_HASH.to_string();
@@ -193,29 +242,25 @@ impl ImmutableLedger {
                 }
                 total_records += 1;
                 match serde_json::from_str::<SealedRecord>(&line) {
-                    Ok(rec) => {
-                        match verify_record(&rec, expected_seq, &expected_prev, &vk) {
-                            Ok(()) => {
-                                verified_records += 1;
-                                head_seq = rec.seq;
-                                head_hash = rec.record_hash.clone();
-                                expected_prev = rec.record_hash;
-                                expected_seq += 1;
-                            }
-                            Err(reason) => {
-                                failures.push(VerificationFailure {
-                                    seq: rec.seq,
-                                    segment: seg_name.clone(),
-                                    line: line_no,
-                                    reason,
-                                });
-                                // Advance chain cursor using the stored record so downstream
-                                // failures vs single-record tampering are clearly distinguishable.
-                                expected_prev = rec.record_hash;
-                                expected_seq = rec.seq + 1;
-                            }
+                    Ok(rec) => match verify_record(&rec, expected_seq, &expected_prev, &vk) {
+                        Ok(()) => {
+                            verified_records += 1;
+                            head_seq = rec.seq;
+                            head_hash = rec.record_hash.clone();
+                            expected_prev = rec.record_hash;
+                            expected_seq += 1;
                         }
-                    }
+                        Err(reason) => {
+                            failures.push(VerificationFailure {
+                                seq: rec.seq,
+                                segment: seg_name.clone(),
+                                line: line_no,
+                                reason,
+                            });
+                            expected_prev = rec.record_hash;
+                            expected_seq = rec.seq + 1;
+                        }
+                    },
                     Err(err) => {
                         failures.push(VerificationFailure {
                             seq: expected_seq,
@@ -235,13 +280,84 @@ impl ImmutableLedger {
             verified_records,
             head_seq,
             head_hash,
-            signer_key_id: self.signer.key_id().to_string(),
-            public_key_hex: self.signer.public_key_hex(),
+            signer_key_id: st.signer.key_id().to_string(),
+            public_key_hex: st.signer.public_key_hex(),
             checked_at: Utc::now(),
             duration_ms: started.elapsed().as_millis() as u64,
             failures,
         })
     }
+}
+
+fn write_record_locked(
+    dir: &Path,
+    st: &mut LedgerState,
+    sealed: &SealedRecord,
+) -> Result<(), LedgerError> {
+    let mut encoded = serde_json::to_string(sealed)?;
+    encoded.push('\n');
+    let bytes = encoded.as_bytes();
+
+    if st.current_segment_bytes + (bytes.len() as u64) > MAX_SEGMENT_BYTES
+        && st.current_segment_bytes > 0
+    {
+        st.current_segment_num += 1;
+        st.current_segment_bytes = 0;
+    }
+
+    let seg_path = segment_path(dir, st.current_segment_num);
+    let mut file = OpenOptions::new().create(true).append(true).open(&seg_path)?;
+
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_data()?;
+
+    st.seq = sealed.seq;
+    st.hash = sealed.record_hash.clone();
+    st.current_segment_bytes += bytes.len() as u64;
+    Ok(())
+}
+
+fn scan_head(dir: &Path) -> Result<(u64, String, u32, u64), LedgerError> {
+    let segments = list_segments(dir)?;
+    let mut seq = 0u64;
+    let mut hash = GENESIS_HASH.to_string();
+    let mut current_segment_num = 1u32;
+    let mut current_segment_bytes = 0u64;
+
+    if let Some((last_num, last_path)) = segments.last() {
+        current_segment_num = *last_num;
+        current_segment_bytes = fs::metadata(last_path)?.len();
+        for (_, path) in segments.iter().rev() {
+            let file = File::open(path)?;
+            let reader = BufReader::new(file);
+            let mut last_line: Option<String> = None;
+            for line in reader.lines() {
+                let l = line?;
+                if !l.trim().is_empty() {
+                    last_line = Some(l);
+                }
+            }
+            if let Some(raw) = last_line {
+                let rec: SealedRecord = serde_json::from_str(&raw)?;
+                seq = rec.seq;
+                hash = rec.record_hash;
+                break;
+            }
+        }
+    }
+
+    Ok((seq, hash, current_segment_num, current_segment_bytes))
+}
+
+pub fn is_valid_segment_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("segment-") else {
+        return false;
+    };
+    let Some(num) = rest.strip_suffix(".tslog") else {
+        return false;
+    };
+    num.len() == 6 && num.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn segment_path(dir: &Path, num: u32) -> PathBuf {
@@ -320,8 +436,9 @@ mod tests {
     #[test]
     fn ledger_appends_verifies_and_catches_disk_tampering() {
         let dir = tempfile::tempdir().unwrap();
-        let signer = LedgerSigner::load_or_generate(&dir.path().join("ledger.key")).unwrap();
-        let ledger = ImmutableLedger::open(&dir.path().join("ledger"), signer.clone()).unwrap();
+        let keys_dir = dir.path().join("keys");
+        let signer = LedgerSigner::load_or_generate(&keys_dir.join("ledger.key")).unwrap();
+        let ledger = ImmutableLedger::open(&dir.path().join("ledger"), &keys_dir, signer).unwrap();
 
         let r1 = ledger.append(mk_frame("1")).unwrap();
         let r2 = ledger.append(mk_frame("2")).unwrap();
@@ -333,7 +450,7 @@ mod tests {
         assert!(report.valid);
         assert_eq!(report.verified_records, 2);
 
-        // Simulate an attacker editing the immutable segment file on disk!
+        // Simulate an attacker editing the immutable segment file on disk
         let seg = dir.path().join("ledger").join("segment-000001.tslog");
         let content = fs::read_to_string(&seg).unwrap();
         let tampered = content.replace("answer 1", "answer X");
@@ -344,5 +461,49 @@ mod tests {
         assert_eq!(bad_report.failures.len(), 1);
         assert_eq!(bad_report.failures[0].seq, 1);
         assert!(bad_report.failures[0].reason.contains("payload tampered"));
+    }
+
+    #[test]
+    fn read_only_mirror_verifies_remote_records_and_rejects_forgery() {
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote_signer =
+            LedgerSigner::load_or_generate(&remote_dir.path().join("keys/ledger.key")).unwrap();
+        let remote_ledger = ImmutableLedger::open(
+            &remote_dir.path().join("ledger"),
+            &remote_dir.path().join("keys"),
+            remote_signer.clone(),
+        )
+        .unwrap();
+
+        let r1 = remote_ledger.append(mk_frame("remote-1")).unwrap();
+        let mut r2 = remote_ledger.append(mk_frame("remote-2")).unwrap();
+
+        // Local analyzer opens with ONLY the remote public key (no private key)
+        let local_dir = tempfile::tempdir().unwrap();
+        let pub_only = LedgerSigner::from_public_hex(&remote_signer.public_key_hex()).unwrap();
+        let local_mirror = ImmutableLedger::open(
+            &local_dir.path().join("ledger"),
+            &local_dir.path().join("keys"),
+            pub_only,
+        )
+        .unwrap();
+
+        assert!(local_mirror.is_read_only());
+        assert!(local_mirror.append(mk_frame("illegal-local")).is_err());
+        assert!(local_mirror.append_verified_remote(r1).is_ok());
+
+        // Forging r2 in transit must be rejected before disk write
+        r2.frame.response_text = "mitm-tampered".into();
+        assert!(local_mirror.append_verified_remote(r2).is_err());
+        assert_eq!(local_mirror.head_seq(), 1);
+        assert!(local_mirror.verify_all().unwrap().valid);
+    }
+
+    #[test]
+    fn rejects_path_traversal_segment_names() {
+        assert!(is_valid_segment_name("segment-000001.tslog"));
+        assert!(!is_valid_segment_name("../segment-000001.tslog"));
+        assert!(!is_valid_segment_name("segment-1.tslog"));
+        assert!(!is_valid_segment_name("evil.sh"));
     }
 }

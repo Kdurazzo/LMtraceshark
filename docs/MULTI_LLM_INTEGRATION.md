@@ -18,9 +18,9 @@ TraceShark aggregates and normalizes reasoning traces from heterogeneous LLM pro
 
 ---
 
-## Ingestion Mode 1: Transparent Reverse-Proxy Tap (Zero Code Changes)
+## Ingestion Mode 1: Transparent Reverse-Proxy Tap (JSON & Live SSE Streaming)
 
-Point your existing LLM SDKs at TraceShark's `/proxy/{provider}/...` route. TraceShark forwards your request and upstream auth header directly to the allowlisted LLM host, streams the upstream response back to your app, and asynchronously dissects, redacts, and cryptographically seals the trace.
+Point your existing LLM SDKs at TraceShark's `/proxy/{provider}/...` route (default port `9740`, configurable via `--port`). TraceShark forwards your request and upstream auth header directly to the allowlisted LLM host, streams the upstream response back to your app—**reassembling both standard JSON and `text/event-stream` SSE streaming deltas (Anthropic `thinking_delta`, OpenAI `response.completed` / `delta.reasoning_content`, Gemini thought parts, DeepSeek streams) with real TTFT capture**—and asynchronously dissects, redacts, and cryptographically seals the trace.
 
 ### Correlation Headers (for Multi-LLM Flow Following)
 Attach optional HTTP headers so TraceShark stitches calls across Anthropic, OpenAI, Gemini, and Ollama into a single **Reasoning Flow**:
@@ -28,19 +28,19 @@ Attach optional HTTP headers so TraceShark stitches calls across Anthropic, Open
 - `X-TraceShark-Span-Id`: Current span ID
 - `X-TraceShark-Parent-Span-Id`: Parent span ID for waterfall nesting
 - `X-TraceShark-Agent`: Logical agent name (e.g. `sre-orchestrator`)
-- `X-TraceShark-Token`: Required only when `TRACESHARK_API_TOKEN` is enabled
+- `X-TraceShark-Token`: Required only when `TRACESHARK_API_TOKEN` is enabled (stripped before forwarding upstream!)
 
 ### OpenAI SDK Example (Python / TypeScript)
 
 ```bash
-export OPENAI_BASE_URL="http://127.0.0.1:8080/proxy/openai/v1"
+export OPENAI_BASE_URL="http://127.0.0.1:9740/proxy/openai/v1"
 ```
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://127.0.0.1:8080/proxy/openai/v1",
+    base_url="http://127.0.0.1:9740/proxy/openai/v1",
     default_headers={
         "X-TraceShark-Trace-Id": "trace-research-001",
         "X-TraceShark-Agent": "planner-o3",
@@ -56,14 +56,14 @@ resp = client.responses.create(
 ### Anthropic SDK Example
 
 ```bash
-export ANTHROPIC_BASE_URL="http://127.0.0.1:8080/proxy/anthropic"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:9740/proxy/anthropic"
 ```
 
 ```python
 import anthropic
 
 client = anthropic.Anthropic(
-    base_url="http://127.0.0.1:8080/proxy/anthropic",
+    base_url="http://127.0.0.1:9740/proxy/anthropic",
     default_headers={
         "X-TraceShark-Trace-Id": "trace-research-001",
         "X-TraceShark-Agent": "claude-reviewer",
@@ -80,7 +80,7 @@ msg = client.messages.create(
 ### Google Gemini REST / SDK Example
 
 ```bash
-curl -s "http://127.0.0.1:8080/proxy/gemini/v1beta/models/gemini-2.5-pro:generateContent?key=$GEMINI_API_KEY" \
+curl -s "http://127.0.0.1:9740/proxy/gemini/v1beta/models/gemini-2.5-pro:generateContent?key=$GEMINI_API_KEY" \
   -H "Content-Type: application/json" \
   -H "X-TraceShark-Trace-Id: trace-research-001" \
   -H "X-TraceShark-Agent: gemini-correlator" \
@@ -90,8 +90,8 @@ curl -s "http://127.0.0.1:8080/proxy/gemini/v1beta/models/gemini-2.5-pro:generat
 ### DeepSeek R1 & Local Ollama
 
 ```bash
-export DEEPSEEK_BASE_URL="http://127.0.0.1:8080/proxy/deepseek/v1"
-export OLLAMA_HOST="http://127.0.0.1:8080/proxy/ollama"
+export DEEPSEEK_BASE_URL="http://127.0.0.1:9740/proxy/deepseek/v1"
+export OLLAMA_HOST="http://127.0.0.1:9740/proxy/ollama"
 ```
 
 ---
@@ -101,7 +101,7 @@ export OLLAMA_HOST="http://127.0.0.1:8080/proxy/ollama"
 Point any OpenTelemetry-instrumented agent (LangGraph, CrewAI, AutoGen, OpenInference, Traceloop, or custom OTel SDKs) to TraceShark's OTLP/HTTP JSON endpoint:
 
 ```bash
-export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://127.0.0.1:8080/otlp/v1/traces"
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://127.0.0.1:9740/otlp/v1/traces"
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/json"
 ```
 
@@ -119,7 +119,7 @@ Recognized span attributes include:
 ### REST Ingest (Single JSON, JSON Array, or NDJSON)
 
 ```bash
-curl -X POST "http://127.0.0.1:8080/api/v1/ingest?provider=anthropic&trace_id=trace-batch-42" \
+curl -X POST "http://127.0.0.1:9740/api/v1/ingest?provider=anthropic&trace_id=trace-batch-42" \
   -H "Content-Type: application/json" \
   --data-binary @captured-response.json
 ```

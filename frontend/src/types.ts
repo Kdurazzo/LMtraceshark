@@ -249,16 +249,45 @@ export interface LedgerVerificationReport {
   }>;
 }
 
+export interface RemoteSyncResult {
+  direction: string;
+  backend: string;
+  records_synced: number;
+  segments_transferred: number;
+  head_seq: number;
+  head_hash: string;
+  verified?: LedgerVerificationReport | null;
+}
+
+export interface RemoteStatus {
+  read_only: boolean;
+  s3_configured: boolean;
+  s3_endpoint?: string | null;
+  s3_bucket?: string | null;
+  s3_region: string;
+  s3_prefix: string;
+  s3_auto_push_secs: number;
+  collector_configured: boolean;
+  remote_collector_url?: string | null;
+  remote_pull_interval_secs: number;
+  last_sync?: RemoteSyncResult | null;
+}
+
 export interface ServerInfo {
   name: string;
   version: string;
   license: string;
+  bind_addr?: string;
   total_traces: number;
   head_seq: number;
   head_hash: string;
   signer_key_id: string;
   public_key_hex: string;
   redact_secrets: boolean;
+  redact_pii: boolean;
+  read_only: boolean;
   auth_enabled: boolean;
   proxy_providers: string[];
+  remote_s3_configured: boolean;
+  remote_collector_configured: boolean;
 }

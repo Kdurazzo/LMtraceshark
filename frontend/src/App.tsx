@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useEffect, useState } from "react";
-import { api } from "./api";
+import { api, getStoredToken, onUnauthorized, setStoredToken } from "./api";
 import { CaptureAuditView } from "./components/CaptureAuditView";
 import { DissectorTree } from "./components/DissectorTree";
 import { FilterBar } from "./components/FilterBar";
@@ -22,6 +22,11 @@ import type {
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("inspector");
   const [theme, setTheme] = useState<"light" | "dark">("light");
+
+  const [authRequired, setAuthRequired] = useState(false);
+  const [tokenInput, setTokenInput] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authVersion, setAuthVersion] = useState(0);
 
   const [info, setInfo] = useState<ServerInfo | null>(null);
   const [fields, setFields] = useState<FieldDescriptor[]>([]);
@@ -49,8 +54,21 @@ export default function App() {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
+  useEffect(() => {
+    onUnauthorized(() => {
+      setAuthRequired(true);
+    });
+  }, []);
+
   const loadMetadata = useCallback(() => {
-    api.getInfo().then(setInfo).catch(() => {});
+    api
+      .getInfo()
+      .then((data) => {
+        setInfo(data);
+        setAuthRequired(false);
+        setAuthError(null);
+      })
+      .catch(() => {});
     api.getFields().then(setFields).catch(() => {});
   }, []);
 
@@ -76,7 +94,7 @@ export default function App() {
         return res.items.length > 0 ? res.items[0].seq : null;
       });
     } catch {
-      // Invalid filter syntax handled cleanly by FilterBar
+      // Invalid filter syntax or 401 handled cleanly
     } finally {
       setLoadingList(false);
     }
@@ -85,15 +103,15 @@ export default function App() {
   useEffect(() => {
     loadMetadata();
     runAudit();
-  }, [loadMetadata, runAudit]);
+  }, [loadMetadata, runAudit, authVersion]);
 
   useEffect(() => {
+    if (authRequired) return;
     loadTraces(appliedFilter);
-  }, [appliedFilter, loadTraces, refreshTick]);
+  }, [appliedFilter, loadTraces, refreshTick, authRequired, authVersion]);
 
-  // Fetch full SealedRecord when selected frame changes
   useEffect(() => {
-    if (selectedSeq === null) {
+    if (selectedSeq === null || authRequired) {
       setSelectedRecord(null);
       return;
     }
@@ -101,13 +119,15 @@ export default function App() {
       .getTrace(selectedSeq)
       .then(setSelectedRecord)
       .catch(() => setSelectedRecord(null));
-  }, [selectedSeq]);
+  }, [selectedSeq, authRequired]);
 
-  // Live WebSocket stream subscription
   useEffect(() => {
+    if (authRequired) return;
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const params = new URLSearchParams();
     if (appliedFilter.trim()) params.set("filter", appliedFilter.trim());
+    const tok = getStoredToken();
+    if (tok) params.set("token", tok);
     const qs = params.toString();
     const url = `${proto}//${window.location.host}/api/v1/ws${qs ? `?${qs}` : ""}`;
 
@@ -138,12 +158,11 @@ export default function App() {
     return () => {
       ws?.close();
     };
-  }, [appliedFilter]);
+  }, [appliedFilter, authRequired, authVersion]);
 
-  // Keyboard navigation (ArrowUp / ArrowDown to step frames just like Wireshark)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (activeTab !== "inspector" || items.length === 0) return;
+      if (activeTab !== "inspector" || items.length === 0 || authRequired) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
 
@@ -159,7 +178,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, items, selectedSeq]);
+  }, [activeTab, items, selectedSeq, authRequired]);
 
   const handleApplyFilter = (expr: string) => {
     setFilterInput(expr);
@@ -191,6 +210,81 @@ export default function App() {
     }
   };
 
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStoredToken(tokenInput);
+    try {
+      const serverInfo = await api.getInfo();
+      setInfo(serverInfo);
+      setAuthRequired(false);
+      setAuthError(null);
+      setTokenInput("");
+      setAuthVersion((v) => v + 1);
+    } catch {
+      setStoredToken("");
+      setAuthError("Invalid API token. Check TRACESHARK_API_TOKEN and try again.");
+    }
+  };
+
+  const handleSignOut = () => {
+    setStoredToken("");
+    setAuthRequired(true);
+    setItems([]);
+    setSelectedRecord(null);
+  };
+
+  if (authRequired) {
+    return (
+      <div
+        className="app-shell"
+        style={{ alignItems: "center", justifyContent: "center", padding: 20 }}
+      >
+        <form
+          onSubmit={handleAuthSubmit}
+          className="section-card"
+          style={{ width: "100%", maxWidth: 420 }}
+        >
+          <h1 className="brand-title" style={{ marginBottom: 8 }}>
+            TraceShark Authentication
+          </h1>
+          <p style={{ margin: "0 0 14px 0", color: "var(--ink-secondary)" }}>
+            This TraceShark instance requires a Bearer API token (
+            <span className="mono">TRACESHARK_API_TOKEN</span>). Your token is kept only in
+            browser <span className="mono">sessionStorage</span> for the current tab.
+          </p>
+          <input
+            id="auth-token-input"
+            type="password"
+            className="filter-input"
+            style={{
+              border: "1px solid var(--border-strong)",
+              borderRadius: 4,
+              background: "var(--bg-inset)",
+              marginBottom: 10,
+            }}
+            placeholder="Enter TraceShark API token..."
+            value={tokenInput}
+            onChange={(e) => setTokenInput(e.target.value)}
+            autoFocus
+          />
+          {authError && (
+            <div className="filter-error-banner" style={{ marginBottom: 10 }}>
+              {authError}
+            </div>
+          )}
+          <button
+            id="btn-auth-submit"
+            type="submit"
+            className="btn btn-primary"
+            style={{ width: "100%", justifyContent: "center" }}
+          >
+            Unlock TraceShark
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       <Toolbar
@@ -204,6 +298,8 @@ export default function App() {
         onSeedDemo={handleSeedDemo}
         seeding={seeding}
         onRunAudit={runAudit}
+        hasAuthToken={Boolean(getStoredToken())}
+        onSignOut={handleSignOut}
       />
 
       {(activeTab === "inspector" || activeTab === "stats") && (
@@ -281,8 +377,8 @@ export default function App() {
           {info?.signer_key_id ?? "—"}
         </span>
         <span>
-          Apache-2.0 · Immutable Append-Only Store · Pre-Seal Secret Redaction{" "}
-          {info?.redact_secrets ? "ON" : "OFF"}
+          Apache-2.0 · {info?.read_only ? "Read-Only Mirror" : "Immutable Append-Only"} · Redaction
+          Secrets:{info?.redact_secrets ? "ON" : "OFF"} PII:{info?.redact_pii ? "ON" : "OFF"}
         </span>
       </footer>
     </div>

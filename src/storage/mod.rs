@@ -3,13 +3,14 @@
 
 pub mod index;
 pub mod ledger;
+pub mod remote;
 
 use crate::model::{LedgerVerificationReport, SealedRecord, TraceFrame};
 use crate::security::crypto::LedgerSigner;
-use crate::security::redact::redact_frame;
+use crate::security::redact::redact_frame_with_options;
 use index::TraceIndex;
 use ledger::ImmutableLedger;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -31,14 +32,38 @@ pub struct TraceStore {
     ledger: Arc<ImmutableLedger>,
     index: Arc<TraceIndex>,
     redact_secrets: bool,
+    redact_pii: bool,
     tx: broadcast::Sender<SealedRecord>,
 }
 
 impl TraceStore {
-    pub fn open(data_dir: &Path, redact_secrets: bool) -> Result<Self, StorageError> {
-        let key_path = data_dir.join("keys").join("ledger.key");
-        let signer = LedgerSigner::load_or_generate(&key_path)?;
-        let ledger = ImmutableLedger::open(&data_dir.join("ledger"), signer)?;
+    pub fn open(
+        data_dir: &Path,
+        redact_secrets: bool,
+        redact_pii: bool,
+        read_only: bool,
+    ) -> Result<Self, StorageError> {
+        let key_dir = data_dir.join("keys");
+        let key_path = key_dir.join("ledger.key");
+        let pub_path = key_dir.join("ledger.key.pub");
+
+        let signer = if read_only {
+            if pub_path.exists() {
+                LedgerSigner::load_public_only(&pub_path)?
+            } else if key_path.exists() {
+                // Convert local key to public-only verifier when opened read-only
+                let rw = LedgerSigner::load_or_generate(&key_path)?;
+                LedgerSigner::from_public_hex(&rw.public_key_hex())?
+            } else {
+                // Empty local mirror awaiting first remote sync (never creates a private key on disk;
+                // pins the remote collector's Ed25519 public key upon first pull).
+                LedgerSigner::ephemeral_read_only()
+            }
+        } else {
+            LedgerSigner::load_or_generate(&key_path)?
+        };
+
+        let ledger = ImmutableLedger::open(&data_dir.join("ledger"), &key_dir, signer)?;
         let index = TraceIndex::open(&data_dir.join("index.db"))?;
 
         // Ensure derived SQLite index is fully caught up with the immutable ledger.
@@ -50,7 +75,6 @@ impl TraceStore {
                 index.insert(rec)?;
             }
         } else if indexed_seq > ledger_head {
-            // Index has stale entries not present in the authoritative ledger; rebuild cleanly.
             index.rebuild_from_ledger(&ledger)?;
         }
 
@@ -60,6 +84,7 @@ impl TraceStore {
             ledger: Arc::new(ledger),
             index: Arc::new(index),
             redact_secrets,
+            redact_pii,
             tx,
         })
     }
@@ -69,6 +94,10 @@ impl TraceStore {
         self.tx.subscribe()
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.ledger.is_read_only()
+    }
+
     /// Redact, cryptographically seal, durably append to the immutable ledger, index, and broadcast.
     pub fn append_frame(&self, mut frame: TraceFrame) -> Result<SealedRecord, StorageError> {
         frame.tokens.normalize();
@@ -76,14 +105,45 @@ impl TraceStore {
             frame.cost_usd = crate::model::estimate_cost_usd(&frame.model, &frame.tokens);
         }
         frame.infer_frame_kind();
-        if self.redact_secrets {
-            redact_frame(&mut frame);
+        if self.redact_secrets || self.redact_pii {
+            redact_frame_with_options(&mut frame, self.redact_secrets, self.redact_pii);
         }
 
         let sealed = self.ledger.append(frame)?;
         self.index.insert(&sealed)?;
         let _ = self.tx.send(sealed.clone());
         Ok(sealed)
+    }
+
+    /// Verify and durably append an already-sealed record mirrored from a remote collector.
+    pub fn append_verified_remote_record(
+        &self,
+        record: SealedRecord,
+    ) -> Result<SealedRecord, StorageError> {
+        let verified = self.ledger.append_verified_remote(record)?;
+        self.index.insert(&verified)?;
+        let _ = self.tx.send(verified.clone());
+        Ok(verified)
+    }
+
+    pub fn pin_remote_public_key(&self, public_key_hex: &str) -> Result<(), StorageError> {
+        Ok(self.ledger.pin_remote_public_key(public_key_hex)?)
+    }
+
+    pub fn install_remote_segment(&self, filename: &str, bytes: &[u8]) -> Result<(), StorageError> {
+        Ok(self.ledger.install_remote_segment(filename, bytes)?)
+    }
+
+    pub fn segment_files(&self) -> Result<Vec<(String, PathBuf)>, StorageError> {
+        Ok(self.ledger.segment_files()?)
+    }
+
+    pub fn read_ledger_range(
+        &self,
+        from_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<SealedRecord>, StorageError> {
+        Ok(self.ledger.read_range(from_seq, Some(limit))?)
     }
 
     /// Run full cryptographic verification across every segment in the immutable ledger.

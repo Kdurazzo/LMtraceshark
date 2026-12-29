@@ -52,25 +52,29 @@ traceshark --data-dir /data verify --json
 
 ---
 
-## 2. Pre-Seal Secret & Credential Redaction
+## 2. Pre-Seal Secret & Optional PII Redaction
 
-By default (`redact_secrets = true`), TraceShark scrubs sensitive values *before* hashing so credentials never enter the immutable log:
+By default (`redact_secrets = true`), TraceShark scrubs sensitive credentials *before* hashing so secrets never enter the immutable log:
 
 - **Provider API Keys**: Anthropic (`sk-ant-...`), OpenAI (`sk-...`, `sk-proj-...`), Google (`AIza...`), GitHub (`ghp_...`, `gho_...`, `ghs_...`), AWS (`AKIA...`)
 - **Tokens & Keys**: `Bearer <token>`, JWTs (`eyJ...`), PEM `-----BEGIN ... PRIVATE KEY-----` blocks
 - **Sensitive JSON / Header Keys**: `authorization`, `x-api-key`, `api_key`, `x-goog-api-key`, `proxy-authorization`, `cookie`, `set-cookie`, `access_token`, `refresh_token`, `client_secret`, `password`, `secret`
+- **Optional PII Redaction (`--redact-pii` / `TRACESHARK_REDACT_PII=true`)**: Scrubs email addresses (`[REDACTED:PII_EMAIL]`), US SSNs (`[REDACTED:PII_SSN]`), and Luhn-validated 13–19 digit payment card numbers (`[REDACTED:PII_CARD]`) without false-positiving on trace IDs or timestamps.
 
 Every scrubbing event increments `frame.redaction_count`, which you can filter with `security.redactions > 0` without ever exposing the original secret value.
 
 ---
 
-## 3. Application, Network & Container Hardening
+## 3. Application, Remote Sync, Network & Container Hardening
 
 | Layer | Control Implemented |
 | --- | --- |
 | **Memory Safety** | 100% safe Rust core (`serde_json`, linear-time ReDoS-proof `regex`, pure-Rust `rustls`) |
-| **SSRF Prevention** | Reverse proxy strictly validates target hostnames against `TRACESHARK_ALLOWED_PROXY_HOSTS` |
-| **Authentication** | Constant-time Bearer / `X-TraceShark-Token` verification (`subtle::ConstantTimeEq`) |
-| **DoS Limits** | Bounded HTTP request body limit (`TRACESHARK_MAX_BODY_BYTES`, default 16 MiB) + upstream 120s timeout |
+| **Remote Mirror Key Separation** | `--read-only` local analyzer never creates or stores a private signing key on disk; pins remote Ed25519 `ledger.key.pub` and rejects key substitution |
+| **Remote Transport & Path Safety** | Enforces HTTPS on non-loopback S3/collector endpoints (unless explicitly opted out) and validates remote segment names strictly against `^segment-\d{6}\.tslog$` |
+| **SSRF Prevention** | Reverse proxy validates target hostnames against `TRACESHARK_ALLOWED_PROXY_HOSTS` and strips `X-TraceShark-Token` before forwarding upstream |
+| **Authentication** | Constant-time Bearer / `X-TraceShark-Token` verification (`subtle::ConstantTimeEq`); `?token=` query auth strictly limited to `/api/v1/ws` (rejected on REST routes); Web UI stores session token in `sessionStorage` only |
+| **Export Hardening** | CSV exports neutralize leading spreadsheet formula characters (`=`, `+`, `-`, `@`) to prevent CSV formula injection |
+| **DoS Limits** | Bounded HTTP request & SSE stream buffer limit (`TRACESHARK_MAX_BODY_BYTES`, default 16 MiB) + upstream 120s timeout |
 | **HTTP Security Headers** | Strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy` |
 | **Container & K8s** | Non-root UID `10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`, `NetworkPolicy`, Pod Security Standards `restricted` |

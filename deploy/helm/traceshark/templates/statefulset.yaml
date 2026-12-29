@@ -31,21 +31,45 @@ spec:
           args: ["serve"]
           ports:
             - name: http
-              containerPort: 8080
+              containerPort: {{ .Values.config.port }}
               protocol: TCP
           env:
-            - name: TRACESHARK_BIND
-              value: "0.0.0.0:8080"
+            - name: TRACESHARK_HOST
+              value: "0.0.0.0"
+            - name: TRACESHARK_PORT
+              value: {{ .Values.config.port | quote }}
             - name: TRACESHARK_DATA_DIR
               value: "/data"
             - name: TRACESHARK_MAX_BODY_BYTES
               value: {{ .Values.config.maxBodyBytes | quote }}
+            - name: TRACESHARK_REDACT_PII
+              value: {{ .Values.config.redactPii | quote }}
+            - name: TRACESHARK_READ_ONLY
+              value: {{ .Values.config.readOnly | quote }}
             - name: TRACESHARK_ALLOWED_PROXY_HOSTS
               value: {{ .Values.config.allowedProxyHosts | quote }}
             - name: TRACESHARK_SEED_DEMO
               value: {{ .Values.config.seedDemo | quote }}
             - name: RUST_LOG
               value: {{ .Values.config.logLevel | quote }}
+            {{- if .Values.remote.s3Endpoint }}
+            - name: TRACESHARK_S3_ENDPOINT
+              value: {{ .Values.remote.s3Endpoint | quote }}
+            - name: TRACESHARK_S3_BUCKET
+              value: {{ .Values.remote.s3Bucket | quote }}
+            - name: TRACESHARK_S3_REGION
+              value: {{ .Values.remote.s3Region | quote }}
+            - name: TRACESHARK_S3_PREFIX
+              value: {{ .Values.remote.s3Prefix | quote }}
+            - name: TRACESHARK_S3_AUTO_PUSH_SECS
+              value: {{ .Values.remote.s3AutoPushSecs | quote }}
+            {{- end }}
+            {{- if .Values.remote.collectorUrl }}
+            - name: TRACESHARK_REMOTE_COLLECTOR_URL
+              value: {{ .Values.remote.collectorUrl | quote }}
+            - name: TRACESHARK_REMOTE_PULL_INTERVAL_SECS
+              value: {{ .Values.remote.pullIntervalSecs | quote }}
+            {{- end }}
           {{- if .Values.existingSecret }}
           envFrom:
             - secretRef:

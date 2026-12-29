@@ -6,9 +6,10 @@ use crate::capture::demo;
 use crate::dissector::{self, CaptureContext};
 use crate::filter::{fields, CompiledFilter, FilterValidation};
 use crate::model::{FrameStatus, IngestionSource, SealedRecord, TraceSummary};
+use crate::storage::remote;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,8 @@ pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
             Json(serde_json::json!({
                 "status": "ready",
                 "head_seq": state.store.head_seq(),
-                "total_traces": total
+                "total_traces": total,
+                "read_only": state.store.is_read_only()
             })),
         ),
         Err(e) => (
@@ -43,14 +45,19 @@ pub async fn get_info(State(state): State<AppState>) -> impl IntoResponse {
         "name": "TraceShark",
         "version": env!("CARGO_PKG_VERSION"),
         "license": "Apache-2.0",
+        "bind_addr": state.config.bind_addr.to_string(),
         "total_traces": total,
         "head_seq": state.store.head_seq(),
         "head_hash": state.store.head_hash(),
         "signer_key_id": state.store.signer_key_id(),
         "public_key_hex": state.store.public_key_hex(),
         "redact_secrets": state.config.redact_secrets,
+        "redact_pii": state.config.redact_pii,
+        "read_only": state.store.is_read_only(),
         "auth_enabled": state.config.api_token.is_some(),
         "proxy_providers": upstreams,
+        "remote_s3_configured": state.config.remote.s3_configured(),
+        "remote_collector_configured": state.config.remote.collector_configured(),
     }))
 }
 
@@ -245,6 +252,157 @@ pub async fn get_fields() -> impl IntoResponse {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ExportFilteredQuery {
+    pub filter: Option<String>,
+    pub format: Option<String>,
+}
+
+/// Wireshark-style "Export Specified Packets": downloads all cryptographically sealed frames
+/// matching the active Display Filter in NDJSON (`.tslog`), JSON, or CSV format.
+pub async fn export_filtered(
+    State(state): State<AppState>,
+    Query(q): Query<ExportFilteredQuery>,
+) -> impl IntoResponse {
+    let compiled = match CompiledFilter::compile(q.filter.as_deref().unwrap_or("")) {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.message, "column": err.column })),
+            )
+                .into_response();
+        }
+    };
+
+    let all = match state.store.list_all(50_000, 0) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let matched: Vec<&SealedRecord> = all.iter().filter(|r| compiled.matches(r)).collect();
+    let fmt = q
+        .format
+        .unwrap_or_else(|| "ndjson".to_string())
+        .to_ascii_lowercase();
+
+    match fmt.as_str() {
+        "json" => {
+            let body = serde_json::to_string_pretty(&matched).unwrap_or_else(|_| "[]".into());
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"traceshark-export.json\"",
+                    ),
+                ],
+                body,
+            )
+                .into_response()
+        }
+        "csv" => {
+            let mut out = String::from(
+                "seq,timestamp,trace_id,provider,model,kind,status,latency_ms,tokens_input,tokens_reasoning,tokens_output,tokens_total,cost_usd,agent,tools,skills,redactions,record_hash\n",
+            );
+            for rec in matched {
+                let f = &rec.frame;
+                let tools = f
+                    .tool_calls
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let skills = f
+                    .skills
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|");
+                out.push_str(&format!(
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{:.6},{},{},{},{},{}\n",
+                    rec.seq,
+                    csv_escape(&f.timestamp.to_rfc3339()),
+                    csv_escape(&f.trace_id),
+                    csv_escape(&f.provider),
+                    csv_escape(&f.model),
+                    f.frame_kind.as_str(),
+                    f.status.as_str(),
+                    f.latency_ms,
+                    f.tokens.input,
+                    f.tokens.reasoning,
+                    f.tokens.output,
+                    f.tokens.total,
+                    f.cost_usd,
+                    csv_escape(&f.agent.agent_name),
+                    csv_escape(&tools),
+                    csv_escape(&skills),
+                    f.redaction_count,
+                    rec.record_hash
+                ));
+            }
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"traceshark-export.csv\"",
+                    ),
+                ],
+                out,
+            )
+                .into_response()
+        }
+        _ => {
+            let mut ndjson = String::new();
+            for rec in matched {
+                if let Ok(line) = serde_json::to_string(rec) {
+                    ndjson.push_str(&line);
+                    ndjson.push('\n');
+                }
+            }
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"traceshark-export.tslog\"",
+                    ),
+                ],
+                ndjson,
+            )
+                .into_response()
+        }
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    // Neutralize CSV formula injection (Excel / Google Sheets) on untrusted LLM output
+    let neutralized = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{}", s)
+    } else {
+        s.to_string()
+    };
+    if neutralized.contains(',')
+        || neutralized.contains('"')
+        || neutralized.contains('\n')
+        || neutralized.contains('\r')
+    {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub struct StatsQuery {
     pub filter: Option<String>,
 }
@@ -381,9 +539,12 @@ pub async fn get_stats(
             f.agent.agent_name.clone()
         };
 
-        // Agent -> Model conversation
         let c_model = conv_map
-            .entry((agent.clone(), format!("{}:{}", f.provider, f.model), "llm".to_string()))
+            .entry((
+                agent.clone(),
+                format!("{}:{}", f.provider, f.model),
+                "llm".to_string(),
+            ))
             .or_insert((0, 0, 0));
         c_model.0 += 1;
         c_model.1 += f.tokens.total;
@@ -391,7 +552,6 @@ pub async fn get_stats(
             c_model.2 += 1;
         }
 
-        // Agent -> Tool conversations
         for tc in &f.tool_calls {
             let c_tool = conv_map
                 .entry((agent.clone(), tc.name.clone(), "tool".to_string()))
@@ -402,7 +562,6 @@ pub async fn get_stats(
             }
         }
 
-        // Agent -> Skill conversations
         for sk in &f.skills {
             let c_skill = conv_map
                 .entry((agent.clone(), sk.name.clone(), "skill".to_string()))
@@ -441,7 +600,6 @@ pub async fn get_stats(
         .collect();
     conversations.sort_by(|a, b| b.calls.cmp(&a.calls).then(b.tokens.cmp(&a.tokens)));
 
-    // Build Wireshark-style I/O graph buckets (up to 16 evenly distributed buckets)
     let mut io_graph = Vec::new();
     if !matched.is_empty() {
         let bucket_size = matched.len().div_ceil(16);
@@ -499,6 +657,119 @@ pub async fn verify_ledger(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
+/// Expose public Ed25519 verifying key + head anchor so remote local analyzers can pin & verify.
+pub async fn get_ledger_pubkey(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "signer_key_id": state.store.signer_key_id(),
+        "public_key_hex": state.store.public_key_hex(),
+        "head_seq": state.store.head_seq(),
+        "head_hash": state.store.head_hash(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LedgerExportQuery {
+    pub from_seq: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+/// Stream ordered `SealedRecord`s for cryptographically verified remote-to-local mirroring.
+pub async fn export_ledger_range(
+    State(state): State<AppState>,
+    Query(q): Query<LedgerExportQuery>,
+) -> impl IntoResponse {
+    let from_seq = q.from_seq.unwrap_or(1).max(1);
+    let limit = q.limit.unwrap_or(500).min(2000);
+    match state.store.read_ledger_range(from_seq, limit) {
+        Ok(records) => Json(records).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Report remote S3 / remote collector configuration and last sync summary (never exposes secrets).
+pub async fn get_remote_status(State(state): State<AppState>) -> impl IntoResponse {
+    let r = &state.config.remote;
+    let last = state
+        .last_remote_sync
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    Json(serde_json::json!({
+        "read_only": state.store.is_read_only(),
+        "s3_configured": r.s3_configured(),
+        "s3_endpoint": r.s3_endpoint,
+        "s3_bucket": r.s3_bucket,
+        "s3_region": r.s3_region,
+        "s3_prefix": r.s3_prefix,
+        "s3_auto_push_secs": r.s3_auto_push_secs,
+        "collector_configured": r.collector_configured(),
+        "remote_collector_url": r.remote_collector_url,
+        "remote_pull_interval_secs": r.remote_pull_interval_secs,
+        "last_sync": last,
+    }))
+}
+
+pub async fn trigger_remote_push(State(state): State<AppState>) -> impl IntoResponse {
+    match remote::push_to_s3(&state.http_client, &state.store, &state.config.remote).await {
+        Ok(res) => {
+            if let Ok(mut guard) = state.last_remote_sync.lock() {
+                *guard = Some(res.clone());
+            }
+            (StatusCode::OK, Json(res)).into_response()
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct PullRequestBody {
+    pub source: Option<String>,
+}
+
+pub async fn trigger_remote_pull(
+    State(state): State<AppState>,
+    body: Option<Json<PullRequestBody>>,
+) -> impl IntoResponse {
+    let preferred = body
+        .and_then(|b| b.0.source)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let result = if preferred == "s3"
+        || (preferred.is_empty()
+            && state.config.remote.s3_configured()
+            && !state.config.remote.collector_configured())
+    {
+        remote::pull_from_s3(&state.http_client, &state.store, &state.config.remote).await
+    } else if state.config.remote.collector_configured() {
+        remote::pull_from_collector(&state.http_client, &state.store, &state.config.remote).await
+    } else {
+        Err("No remote storage configured. Set TRACESHARK_REMOTE_COLLECTOR_URL or TRACESHARK_S3_* variables.".to_string())
+    };
+
+    match result {
+        Ok(res) => {
+            if let Ok(mut guard) = state.last_remote_sync.lock() {
+                *guard = Some(res.clone());
+            }
+            (StatusCode::OK, Json(res)).into_response()
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct IngestQuery {
     pub provider: Option<String>,
@@ -512,6 +783,17 @@ pub async fn ingest_traces(
     Query(q): Query<IngestQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
+    if state.store.is_read_only() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "read_only_mode",
+                "message": "Local analyzer is in read-only mode; use remote pull to mirror remote logs"
+            })),
+        )
+            .into_response();
+    }
+
     let text = match std::str::from_utf8(&body) {
         Ok(s) => s,
         Err(_) => {
@@ -572,6 +854,14 @@ pub async fn ingest_otlp(
     State(state): State<AppState>,
     Json(payload): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    if state.store.is_read_only() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "read_only_mode" })),
+        )
+            .into_response();
+    }
+
     let ctx = CaptureContext {
         ingestion_source: IngestionSource::Otlp,
         ..CaptureContext::default()
@@ -610,6 +900,14 @@ pub async fn ingest_otlp(
 }
 
 pub async fn seed_demo(State(state): State<AppState>) -> impl IntoResponse {
+    if state.store.is_read_only() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "read_only_mode" })),
+        )
+            .into_response();
+    }
+
     let frames = demo::generate_demo_frames();
     let mut seqs = Vec::with_capacity(frames.len());
     for f in frames {

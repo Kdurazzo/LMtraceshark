@@ -1,9 +1,14 @@
 // Copyright 2026 TraceShark Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { LedgerVerificationReport, ServerInfo } from "../types";
+import type {
+  LedgerVerificationReport,
+  RemoteStatus,
+  RemoteSyncResult,
+  ServerInfo,
+} from "../types";
 
 interface CaptureAuditViewProps {
   info: ServerInfo | null;
@@ -130,6 +135,18 @@ export function CaptureAuditView({
   const [ingestStatus, setIngestStatus] = useState<string | null>(null);
   const [ingesting, setIngesting] = useState(false);
 
+  const [remoteStatus, setRemoteStatus] = useState<RemoteStatus | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+
+  const refreshRemoteStatus = () => {
+    api.getRemoteStatus().then(setRemoteStatus).catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshRemoteStatus();
+  }, []);
+
   const handleIngest = async () => {
     setIngesting(true);
     setIngestStatus(null);
@@ -149,7 +166,32 @@ export function CaptureAuditView({
     }
   };
 
-  const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
+  const handleRemoteAction = async (
+    action: () => Promise<RemoteSyncResult>,
+  ) => {
+    setSyncBusy(true);
+    setSyncMessage(null);
+    try {
+      const res = await action();
+      const verSuffix = res.verified
+        ? res.verified.valid
+          ? ` · Verified ${res.verified.verified_records}/${res.verified.total_records}`
+          : ` · TAMPER ALERT (${res.verified.failures.length} failures)`
+        : "";
+      setSyncMessage(
+        `${res.direction.toUpperCase()} succeeded (${res.backend}): ${res.records_synced} record(s), head #${res.head_seq}${verSuffix}`,
+      );
+      refreshRemoteStatus();
+      onIngested();
+    } catch (err) {
+      setSyncMessage(`Error: ${(err as Error).message}`);
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const origin =
+    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:9740";
 
   return (
     <main className="scroll-view">
@@ -215,11 +257,15 @@ export function CaptureAuditView({
               </div>
               <div className="kv-row">
                 <span className="kv-key">head_hash:</span>
-                <span className="kv-val">{report.head_hash}</span>
+                <span className="kv-val" title={report.head_hash}>
+                  {report.head_hash}
+                </span>
               </div>
               <div className="kv-row">
                 <span className="kv-key">ed25519_pubkey:</span>
-                <span className="kv-val">{report.public_key_hex}</span>
+                <span className="kv-val" title={report.public_key_hex}>
+                  {report.public_key_hex}
+                </span>
               </div>
             </div>
             {report.failures.length > 0 && (
@@ -236,9 +282,19 @@ export function CaptureAuditView({
 
         <div className="kv-grid">
           <div className="kv-row">
+            <span className="kv-key">mode:</span>
+            <span className="kv-val">
+              {info?.read_only ? "READ-ONLY LOCAL ANALYZER MIRROR" : "READ-WRITE COLLECTOR"}
+            </span>
+          </div>
+          <div className="kv-row">
+            <span className="kv-key">listen_addr:</span>
+            <span className="kv-val">{info?.bind_addr ?? "127.0.0.1:9740"}</span>
+          </div>
+          <div className="kv-row">
             <span className="kv-key">pre_seal_redaction:</span>
             <span className="kv-val">
-              {info?.redact_secrets ? "ENABLED (API keys, Bearer, JWT scrubbed)" : "DISABLED"}
+              Secrets {info?.redact_secrets ? "ON" : "OFF"} · PII {info?.redact_pii ? "ON" : "OFF"}
             </span>
           </div>
           <div className="kv-row">
@@ -247,11 +303,108 @@ export function CaptureAuditView({
               {info?.auth_enabled ? "ENFORCED (Bearer / X-TraceShark-Token)" : "LOCAL DEV MODE"}
             </span>
           </div>
-          <div className="kv-row">
-            <span className="kv-key">cli_offline_audit:</span>
-            <span className="kv-val">traceshark verify --json</span>
+        </div>
+      </section>
+
+      {/* Remote Ledger Storage & Local Analysis Sync */}
+      <section className="section-card">
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            marginBottom: 10,
+          }}
+        >
+          <div>
+            <h2 style={{ marginBottom: 3 }}>Remote Storage &amp; Local Analysis Sync</h2>
+            <span style={{ color: "var(--ink-secondary)", fontSize: 12 }}>
+              Store captured logs remotely in S3-compatible WORM object storage or a Kubernetes
+              collector, then mirror and cryptographically verify them locally with only the
+              remote Ed25519 public key.
+            </span>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button
+              id="btn-remote-push"
+              className="btn"
+              disabled={syncBusy || !remoteStatus?.s3_configured}
+              onClick={() => handleRemoteAction(() => api.remotePush())}
+              title="Push immutable .tslog segments, public key, and checkpoint anchor to remote S3"
+            >
+              Push to Remote S3
+            </button>
+            <button
+              id="btn-remote-pull-s3"
+              className="btn"
+              disabled={syncBusy || !remoteStatus?.s3_configured}
+              onClick={() => handleRemoteAction(() => api.remotePull("s3"))}
+              title="Pull and cryptographically verify remote S3 segments locally"
+            >
+              Pull from Remote S3
+            </button>
+            <button
+              id="btn-remote-pull-collector"
+              className="btn btn-primary"
+              disabled={syncBusy || !remoteStatus?.collector_configured}
+              onClick={() => handleRemoteAction(() => api.remotePull("collector"))}
+              title="Mirror and verify new records from remote TraceShark collector"
+            >
+              Pull from Remote Collector
+            </button>
           </div>
         </div>
+
+        <div className="kv-grid" style={{ marginBottom: 10 }}>
+          <div className="kv-row">
+            <span className="kv-key">s3_remote_storage:</span>
+            <span className="kv-val">
+              {remoteStatus?.s3_configured
+                ? `s3://${remoteStatus.s3_bucket}/${remoteStatus.s3_prefix} (${remoteStatus.s3_endpoint})`
+                : "Not configured (set TRACESHARK_S3_ENDPOINT & TRACESHARK_S3_BUCKET)"}
+            </span>
+          </div>
+          <div className="kv-row">
+            <span className="kv-key">remote_collector:</span>
+            <span className="kv-val">
+              {remoteStatus?.collector_configured
+                ? `${remoteStatus.remote_collector_url} (poll: ${remoteStatus.remote_pull_interval_secs}s)`
+                : "Not configured (set TRACESHARK_REMOTE_COLLECTOR_URL)"}
+            </span>
+          </div>
+        </div>
+
+        {syncMessage && (
+          <div
+            className="mono"
+            style={{
+              marginBottom: 10,
+              fontSize: 11.5,
+              color: syncMessage.startsWith("Error") ? "var(--err)" : "var(--ok)",
+            }}
+          >
+            {syncMessage}
+          </div>
+        )}
+
+        <pre className="code-block">
+{`# 1. Collector mode (remote server / K8s) — archive immutable segments to S3/MinIO every 30s:
+traceshark serve --host 0.0.0.0 --port 9740 \\
+  --s3-endpoint https://s3.us-east-1.amazonaws.com --s3-bucket my-traceshark-worm \\
+  --s3-auto-push-secs 30
+
+# 2. Local Analyzer mode (workstation) — mirror & verify remote logs locally in read-only mode:
+traceshark --data-dir ./local-mirror serve --port 9741 --read-only \\
+  --remote-collector-url https://traceshark.internal:9740 \\
+  --remote-pull-interval-secs 15
+
+# Or pull directly from S3/MinIO for offline local analysis:
+traceshark --data-dir ./local-mirror remote pull --source s3 \\
+  --s3-endpoint https://s3.us-east-1.amazonaws.com --s3-bucket my-traceshark-worm`}
+        </pre>
       </section>
 
       {/* Two-Column: Importer Studio + Live Proxy/OTLP Integration */}
@@ -313,9 +466,13 @@ export function CaptureAuditView({
               id="btn-ingest-submit"
               className="btn btn-primary"
               onClick={handleIngest}
-              disabled={ingesting}
+              disabled={ingesting || Boolean(info?.read_only)}
             >
-              {ingesting ? "Dissecting & Sealing..." : "Dissect & Seal Trace"}
+              {info?.read_only
+                ? "Read-Only Mode"
+                : ingesting
+                  ? "Dissecting & Sealing..."
+                  : "Dissect & Seal Trace"}
             </button>
           </div>
 
@@ -334,21 +491,21 @@ export function CaptureAuditView({
         </section>
 
         <section className="section-card">
-          <h3>Live Capture — Reverse Proxy Tap &amp; OTLP Collector</h3>
+          <h3>Live Capture — Streaming Reverse Proxy Tap &amp; OTLP Collector</h3>
           <p style={{ margin: "0 0 10px 0", color: "var(--ink-secondary)", fontSize: 12 }}>
-            Route live multi-LLM SDK traffic through TraceShark's SSRF-hardened reverse proxy
-            tap (credentials are forwarded upstream and never stored), or emit OpenTelemetry
+            Route live multi-LLM SDK traffic (including streaming SSE responses with real TTFT
+            capture) through TraceShark's SSRF-hardened reverse proxy tap, or emit OpenTelemetry
             GenAI spans directly to the OTLP collector.
           </p>
 
           <div className="kv-key" style={{ marginBottom: 4 }}>
-            1. OpenAI / Anthropic / Gemini / Ollama Reverse Proxy Tap
+            1. OpenAI / Anthropic / Gemini / DeepSeek / Ollama Reverse Proxy Tap
           </div>
           <pre className="code-block" style={{ marginBottom: 10 }}>
-{`# OpenAI SDK (o1 / o3 / o4-mini / GPT)
+{`# OpenAI SDK (o1 / o3 / o4-mini / GPT — JSON & SSE streaming)
 export OPENAI_BASE_URL="${origin}/proxy/openai/v1"
 
-# Anthropic SDK (Claude Extended Thinking)
+# Anthropic SDK (Claude Extended Thinking — JSON & SSE streaming)
 export ANTHROPIC_BASE_URL="${origin}/proxy/anthropic"
 
 # DeepSeek R1 / Local Ollama

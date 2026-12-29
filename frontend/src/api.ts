@@ -6,6 +6,8 @@ import type {
   FilterValidation,
   FlowDetailResponse,
   LedgerVerificationReport,
+  RemoteStatus,
+  RemoteSyncResult,
   SealedRecord,
   ServerInfo,
   StatsResponse,
@@ -13,8 +15,58 @@ import type {
   TraceListResponse,
 } from "./types";
 
+const TOKEN_STORAGE_KEY = "traceshark_api_token";
+
+export class AuthRequiredError extends Error {
+  constructor() {
+    super("Authentication required");
+    this.name = "AuthRequiredError";
+  }
+}
+
+export function getStoredToken(): string {
+  try {
+    return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredToken(token: string): void {
+  try {
+    if (token.trim()) {
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
+    } else {
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore restricted storage contexts
+  }
+}
+
+let unauthorizedListener: (() => void) | null = null;
+export function onUnauthorized(cb: () => void) {
+  unauthorizedListener = cb;
+}
+
+function authHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  const tok = getStoredToken();
+  if (tok) {
+    headers.set("Authorization", `Bearer ${tok}`);
+  }
+  return headers;
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, {
+    ...init,
+    headers: authHeaders(init?.headers),
+  });
+  if (res.status === 401) {
+    unauthorizedListener?.();
+    throw new AuthRequiredError();
+  }
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: res.statusText }));
     throw new Error(body.error || `HTTP ${res.status}`);
@@ -56,6 +108,18 @@ export const api = {
 
   verifyLedger: () => fetchJson<LedgerVerificationReport>("/api/v1/ledger/verify"),
 
+  getRemoteStatus: () => fetchJson<RemoteStatus>("/api/v1/remote/status"),
+
+  remotePush: () =>
+    fetchJson<RemoteSyncResult>("/api/v1/remote/push", { method: "POST" }),
+
+  remotePull: (source?: "s3" | "collector") =>
+    fetchJson<RemoteSyncResult>("/api/v1/remote/pull", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: source ?? null }),
+    }),
+
   seedDemo: () =>
     fetchJson<{ seeded: number; seqs: number[]; head_hash: string }>("/api/v1/demo/seed", {
       method: "POST",
@@ -75,5 +139,30 @@ export const api = {
         body: payload,
       },
     );
+  },
+
+  downloadExport: async (filter: string, format: "ndjson" | "json" | "csv") => {
+    const params = new URLSearchParams({ format });
+    if (filter.trim()) params.set("filter", filter.trim());
+    const res = await fetch(`/api/v1/export?${params.toString()}`, {
+      headers: authHeaders(),
+    });
+    if (res.status === 401) {
+      unauthorizedListener?.();
+      throw new AuthRequiredError();
+    }
+    if (!res.ok) {
+      throw new Error(`Export failed (HTTP ${res.status})`);
+    }
+    const blob = await res.blob();
+    const ext = format === "ndjson" ? "tslog" : format;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `traceshark-export.${ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   },
 };

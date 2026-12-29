@@ -4,6 +4,8 @@
 # Local zero-cost build, test, security check, and container workflow
 # (no paid GitHub Actions or paid GitHub services required).
 
+PORT ?= 9740
+
 .PHONY: all ui build release test lint fmt verify run-demo docker clean
 
 all: build
@@ -31,7 +33,7 @@ verify:
 	cargo run -- --data-dir ./data verify
 
 run-demo: ui
-	cargo run -- --data-dir ./data serve --seed-demo
+	cargo run -- --data-dir ./data serve --port $(PORT) --seed-demo
 
 docker:
 	docker build -t traceshark:local .

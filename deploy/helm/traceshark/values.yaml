@@ -5,19 +5,32 @@ image:
 
 service:
   type: ClusterIP
-  port: 8080
+  port: 9740
 
 persistence:
   size: 20Gi
   storageClassName: ""
 
 config:
+  port: 9740
   maxBodyBytes: 16777216
+  redactPii: false
+  readOnly: false
   allowedProxyHosts: "api.openai.com,api.anthropic.com,generativelanguage.googleapis.com,api.deepseek.com"
   seedDemo: false
   logLevel: "traceshark=info"
 
-# Name of an existing Kubernetes Secret holding TRACESHARK_API_TOKEN (and optional TRACESHARK_SIGNING_KEY_HEX)
+remote:
+  s3Endpoint: ""
+  s3Bucket: ""
+  s3Region: "us-east-1"
+  s3Prefix: "traceshark/"
+  s3AutoPushSecs: 0
+  collectorUrl: ""
+  pullIntervalSecs: 0
+
+# Name of an existing Kubernetes Secret holding TRACESHARK_API_TOKEN,
+# optional TRACESHARK_SIGNING_KEY_HEX, and optional TRACESHARK_S3_ACCESS_KEY_ID / SECRET
 existingSecret: ""
 
 networkPolicy:

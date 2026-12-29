@@ -32,7 +32,7 @@ spec:
           args: ["serve"]
           ports:
             - name: http
-              containerPort: 8080
+              containerPort: 9740
               protocol: TCP
           envFrom:
             - configMapRef:

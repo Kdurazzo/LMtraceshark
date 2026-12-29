@@ -12,15 +12,15 @@ mod storage;
 
 use crate::api::AppState;
 use crate::capture::demo;
-use crate::config::Config;
+use crate::config::{Config, RemoteConfig, DEFAULT_HOST, DEFAULT_PORT};
 use crate::dissector::CaptureContext;
 use crate::filter::CompiledFilter;
 use crate::model::IngestionSource;
-use crate::storage::TraceStore;
-use clap::{Parser, Subcommand};
+use crate::storage::{remote, TraceStore};
+use clap::{Args, Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -38,13 +38,114 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args, Debug, Clone)]
+struct RemoteCliArgs {
+    /// S3-compatible endpoint URL (e.g. https://s3.us-east-1.amazonaws.com or https://minio.internal:9000)
+    #[arg(long, env = "TRACESHARK_S3_ENDPOINT")]
+    s3_endpoint: Option<String>,
+
+    /// S3-compatible bucket name for remote immutable ledger storage
+    #[arg(long, env = "TRACESHARK_S3_BUCKET")]
+    s3_bucket: Option<String>,
+
+    /// S3 region
+    #[arg(long, env = "TRACESHARK_S3_REGION", default_value = "us-east-1")]
+    s3_region: String,
+
+    /// Object key prefix inside S3 bucket
+    #[arg(long, env = "TRACESHARK_S3_PREFIX", default_value = "traceshark/")]
+    s3_prefix: String,
+
+    /// S3 access key ID (also reads AWS_ACCESS_KEY_ID)
+    #[arg(long, env = "TRACESHARK_S3_ACCESS_KEY_ID")]
+    s3_access_key_id: Option<String>,
+
+    /// S3 secret access key (also reads AWS_SECRET_ACCESS_KEY)
+    #[arg(long, env = "TRACESHARK_S3_SECRET_ACCESS_KEY")]
+    s3_secret_access_key: Option<String>,
+
+    /// Optional S3 session token (STS / IRSA)
+    #[arg(long, env = "TRACESHARK_S3_SESSION_TOKEN")]
+    s3_session_token: Option<String>,
+
+    /// Auto-push immutable segments to S3 every N seconds (0 = manual only)
+    #[arg(long, env = "TRACESHARK_S3_AUTO_PUSH_SECS", default_value_t = 0)]
+    s3_auto_push_secs: u64,
+
+    /// Remote TraceShark collector URL to pull sealed traces from for local analysis
+    #[arg(long, env = "TRACESHARK_REMOTE_COLLECTOR_URL")]
+    remote_collector_url: Option<String>,
+
+    /// Bearer token for authenticating to the remote TraceShark collector
+    #[arg(long, env = "TRACESHARK_REMOTE_COLLECTOR_TOKEN")]
+    remote_collector_token: Option<String>,
+
+    /// Background pull interval in seconds when mirroring a remote collector or S3 bucket (0 = manual)
+    #[arg(long, env = "TRACESHARK_REMOTE_PULL_INTERVAL_SECS", default_value_t = 0)]
+    remote_pull_interval_secs: u64,
+
+    /// Permit plain HTTP for non-loopback remote endpoints (dev/internal only; HTTPS enforced by default)
+    #[arg(long, env = "TRACESHARK_ALLOW_INSECURE_REMOTE_HTTP", default_value_t = false)]
+    allow_insecure_remote_http: bool,
+}
+
+impl RemoteCliArgs {
+    fn into_config(self) -> RemoteConfig {
+        RemoteConfig {
+            s3_endpoint: self.s3_endpoint,
+            s3_bucket: self.s3_bucket,
+            s3_region: self.s3_region,
+            s3_prefix: self.s3_prefix,
+            s3_access_key_id: self
+                .s3_access_key_id
+                .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok()),
+            s3_secret_access_key: self
+                .s3_secret_access_key
+                .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok()),
+            s3_session_token: self
+                .s3_session_token
+                .or_else(|| std::env::var("AWS_SESSION_TOKEN").ok()),
+            s3_auto_push_secs: self.s3_auto_push_secs,
+            remote_collector_url: self.remote_collector_url,
+            remote_collector_token: self.remote_collector_token,
+            remote_pull_interval_secs: self.remote_pull_interval_secs,
+            allow_insecure_http: self.allow_insecure_remote_http,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum RemoteCommand {
+    /// Push local immutable .tslog segments, public key, and checkpoint anchor to remote S3 storage
+    Push {
+        #[command(flatten)]
+        remote: RemoteCliArgs,
+    },
+    /// Pull remote logs (from S3 or a remote TraceShark collector), verify signatures locally, and index
+    Pull {
+        /// Preferred remote source (`auto`, `s3`, or `collector`)
+        #[arg(long, default_value = "auto")]
+        source: String,
+        #[command(flatten)]
+        remote: RemoteCliArgs,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Launch the TraceShark server, Web UI, OTLP collector, and reverse-proxy tap
     Serve {
-        /// Bind address (host:port)
-        #[arg(long, env = "TRACESHARK_BIND", default_value = "127.0.0.1:8080")]
-        bind: SocketAddr,
+        /// Listen host IP (combined with --port unless --bind is explicitly set)
+        #[arg(long, env = "TRACESHARK_HOST", default_value = DEFAULT_HOST)]
+        host: String,
+
+        /// Listen TCP port (defaults to 9740 to avoid conflicts with 8080/3000/5000)
+        #[arg(short, long, env = "TRACESHARK_PORT", default_value_t = DEFAULT_PORT)]
+        port: u16,
+
+        /// Explicit host:port bind address (overrides --host and --port when set)
+        #[arg(long, env = "TRACESHARK_BIND")]
+        bind: Option<SocketAddr>,
 
         /// Optional Bearer token required for API/WebSocket/Ingest requests
         #[arg(long, env = "TRACESHARK_API_TOKEN")]
@@ -58,6 +159,14 @@ enum Commands {
         #[arg(long, env = "TRACESHARK_NO_REDACT", default_value_t = false)]
         no_redact: bool,
 
+        /// Enable optional PII redaction (emails, SSNs, Luhn-validated payment cards) before sealing
+        #[arg(long, env = "TRACESHARK_REDACT_PII", default_value_t = false)]
+        redact_pii: bool,
+
+        /// Open local ledger in read-only analyzer/mirror mode (ideal when analyzing remote logs locally)
+        #[arg(long, env = "TRACESHARK_READ_ONLY", default_value_t = false)]
+        read_only: bool,
+
         /// Seed realistic multi-LLM demo flows on first boot if ledger is empty
         #[arg(long, env = "TRACESHARK_SEED_DEMO", default_value_t = false)]
         seed_demo: bool,
@@ -65,6 +174,15 @@ enum Commands {
         /// Allowed CORS origin (defaults to permissive for local development)
         #[arg(long, env = "TRACESHARK_CORS_ORIGIN")]
         cors_origin: Option<String>,
+
+        #[command(flatten)]
+        remote: RemoteCliArgs,
+    },
+
+    /// Replicate immutable logs to/from remote S3-compatible storage or a remote TraceShark collector
+    Remote {
+        #[command(subcommand)]
+        action: RemoteCommand,
     },
 
     /// Cryptographically verify the entire immutable SHA-256 hash chain and Ed25519 signatures
@@ -84,11 +202,14 @@ enum Commands {
         /// Optional trace_id override
         #[arg(long)]
         trace_id: Option<String>,
+        /// Enable optional PII redaction in addition to secret redaction
+        #[arg(long, env = "TRACESHARK_REDACT_PII", default_value_t = false)]
+        redact_pii: bool,
     },
 
     /// TShark-style CLI display filter query against the immutable ledger
     Filter {
-        /// Wireshark-style display filter expression (e.g. 'llm.provider == "anthropic" && tokens.reasoning > 1000')
+        /// Wireshark-style display filter expression
         expr: String,
         /// Output matching frames as JSON
         #[arg(long, default_value_t = false)]
@@ -111,17 +232,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command {
         Commands::Serve {
+            host,
+            port,
             bind,
             api_token,
             max_body_bytes,
             no_redact,
+            redact_pii,
+            read_only,
             seed_demo,
             cors_origin,
+            remote: remote_args,
         } => {
+            let bind_addr = Config::resolve_bind_addr(bind, &host, port)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            let remote_cfg = remote_args.into_config();
             let redact_secrets = !no_redact;
-            let store = TraceStore::open(&cli.data_dir, redact_secrets)?;
 
-            if seed_demo && store.head_seq() == 0 {
+            // Default to read-only local analyzer mode if user explicitly passed --read-only
+            let store = TraceStore::open(&cli.data_dir, redact_secrets, redact_pii, read_only)?;
+
+            if seed_demo && !read_only && store.head_seq() == 0 {
                 let frames = demo::generate_demo_frames();
                 let count = frames.len();
                 for f in frames {
@@ -131,52 +262,184 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let config = Config {
-                bind_addr: bind,
+                bind_addr,
                 data_dir: cli.data_dir.clone(),
                 api_token,
                 max_body_bytes,
                 redact_secrets,
+                redact_pii,
+                read_only,
                 seed_demo,
                 proxy_upstreams: Config::default_proxy_upstreams(),
                 allowed_proxy_hosts: Config::default_allowed_proxy_hosts(),
                 cors_origin,
+                remote: remote_cfg.clone(),
             };
 
             let http_client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(120))
                 .build()?;
 
+            let last_remote_sync = Arc::new(Mutex::new(None));
+
+            // Spawn background auto-push to remote S3 storage if configured
+            if remote_cfg.s3_auto_push_secs > 0 && remote_cfg.s3_configured() {
+                let bg_client = http_client.clone();
+                let bg_store = store.clone();
+                let bg_cfg = remote_cfg.clone();
+                let bg_last = last_remote_sync.clone();
+                tokio::spawn(async move {
+                    let mut last_pushed_seq = 0u64;
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                        bg_cfg.s3_auto_push_secs.max(5),
+                    ));
+                    loop {
+                        interval.tick().await;
+                        let head = bg_store.head_seq();
+                        if head > last_pushed_seq {
+                            match remote::push_to_s3(&bg_client, &bg_store, &bg_cfg).await {
+                                Ok(res) => {
+                                    last_pushed_seq = res.head_seq;
+                                    tracing::info!(
+                                        head_seq = res.head_seq,
+                                        backend = %res.backend,
+                                        "replicated immutable ledger to remote S3 storage"
+                                    );
+                                    if let Ok(mut g) = bg_last.lock() {
+                                        *g = Some(res);
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "background S3 push failed");
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Spawn background auto-pull for analyzing remotely stored logs locally
+            if remote_cfg.remote_pull_interval_secs > 0
+                && (remote_cfg.collector_configured() || remote_cfg.s3_configured())
+            {
+                let bg_client = http_client.clone();
+                let bg_store = store.clone();
+                let bg_cfg = remote_cfg.clone();
+                let bg_last = last_remote_sync.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                        bg_cfg.remote_pull_interval_secs.max(5),
+                    ));
+                    loop {
+                        interval.tick().await;
+                        let res = if bg_cfg.collector_configured() {
+                            remote::pull_from_collector(&bg_client, &bg_store, &bg_cfg).await
+                        } else {
+                            remote::pull_from_s3(&bg_client, &bg_store, &bg_cfg).await
+                        };
+                        match res {
+                            Ok(sync) => {
+                                if sync.records_synced > 0 {
+                                    tracing::info!(
+                                        synced = sync.records_synced,
+                                        head_seq = sync.head_seq,
+                                        backend = %sync.backend,
+                                        "mirrored & verified remote traces locally"
+                                    );
+                                }
+                                if let Ok(mut g) = bg_last.lock() {
+                                    *g = Some(sync);
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "background remote pull failed");
+                            }
+                        }
+                    }
+                });
+            }
+
             let state = AppState {
                 config: Arc::new(config),
                 store: store.clone(),
                 http_client,
+                last_remote_sync,
             };
 
             let app = api::build_router(state);
 
             tracing::info!(
-                bind = %bind,
+                bind = %bind_addr,
                 data_dir = %cli.data_dir.display(),
                 head_seq = store.head_seq(),
+                read_only = store.is_read_only(),
                 key_id = %store.signer_key_id(),
                 "TraceShark listening"
             );
 
-            let listener = tokio::net::TcpListener::bind(bind).await?;
+            let listener = tokio::net::TcpListener::bind(bind_addr).await?;
             axum::serve(listener, app).await?;
         }
 
+        Commands::Remote { action } => {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()?;
+            match action {
+                RemoteCommand::Push { remote: r_args } => {
+                    let cfg = r_args.into_config();
+                    let store = TraceStore::open(&cli.data_dir, true, false, false)?;
+                    let res = remote::push_to_s3(&client, &store, &cfg)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                RemoteCommand::Pull {
+                    source,
+                    remote: r_args,
+                } => {
+                    let cfg = r_args.into_config();
+                    let store = TraceStore::open(&cli.data_dir, true, false, true)?;
+                    let pref = source.to_ascii_lowercase();
+                    let res = if pref == "s3"
+                        || (pref == "auto" && cfg.s3_configured() && !cfg.collector_configured())
+                    {
+                        remote::pull_from_s3(&client, &store, &cfg).await
+                    } else if cfg.collector_configured() {
+                        remote::pull_from_collector(&client, &store, &cfg).await
+                    } else {
+                        Err("Configure --remote-collector-url or --s3-endpoint/--s3-bucket".into())
+                    }
+                    .map_err(std::io::Error::other)?;
+
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    if let Some(ref v) = res.verified {
+                        if !v.valid {
+                            std::process::exit(2);
+                        }
+                    }
+                }
+            }
+        }
+
         Commands::Verify { json } => {
-            let store = TraceStore::open(&cli.data_dir, true)?;
+            let store = TraceStore::open(&cli.data_dir, true, false, true)?;
             let report = store.verify_ledger()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
                     "Ledger Status : {}",
-                    if report.valid { "VALID (TAMPER-FREE)" } else { "TAMPER DETECTED" }
+                    if report.valid {
+                        "VALID (TAMPER-FREE)"
+                    } else {
+                        "TAMPER DETECTED"
+                    }
                 );
-                println!("Records       : {}/{}", report.verified_records, report.total_records);
+                println!(
+                    "Records       : {}/{}",
+                    report.verified_records, report.total_records
+                );
                 println!("Head Seq      : {}", report.head_seq);
                 println!("Head Hash     : {}", report.head_hash);
                 println!("Signer Key ID : {}", report.signer_key_id);
@@ -197,8 +460,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             file,
             provider,
             trace_id,
+            redact_pii,
         } => {
-            let store = TraceStore::open(&cli.data_dir, true)?;
+            let store = TraceStore::open(&cli.data_dir, true, redact_pii, false)?;
             let text = std::fs::read_to_string(&file)?;
             let ctx = CaptureContext {
                 ingestion_source: IngestionSource::Import,
@@ -223,13 +487,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Filter { expr, json } => {
-            let store = TraceStore::open(&cli.data_dir, true)?;
+            let store = TraceStore::open(&cli.data_dir, true, false, true)?;
             let compiled = CompiledFilter::compile(&expr)?;
             let records = store.list_all(50_000, 0)?;
-            let matched: Vec<_> = records
-                .into_iter()
-                .filter(|r| compiled.matches(r))
-                .collect();
+            let matched: Vec<_> = records.into_iter().filter(|r| compiled.matches(r)).collect();
             if json {
                 println!("{}", serde_json::to_string_pretty(&matched)?);
             } else {
@@ -255,9 +516,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Reindex => {
-            let store = TraceStore::open(&cli.data_dir, true)?;
+            let store = TraceStore::open(&cli.data_dir, true, false, true)?;
             let count = store.reindex()?;
-            println!("Rebuilt SQLite index from immutable ledger ({} records).", count);
+            println!(
+                "Rebuilt SQLite index from immutable ledger ({} records).",
+                count
+            );
         }
     }
 

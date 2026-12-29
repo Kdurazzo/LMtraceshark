@@ -4,8 +4,16 @@ metadata:
   name: traceshark-config
   namespace: traceshark
 data:
-  TRACESHARK_BIND: "0.0.0.0:8080"
+  TRACESHARK_HOST: "0.0.0.0"
+  TRACESHARK_PORT: "9740"
   TRACESHARK_DATA_DIR: "/data"
   TRACESHARK_MAX_BODY_BYTES: "16777216"
+  TRACESHARK_REDACT_PII: "false"
   TRACESHARK_ALLOWED_PROXY_HOSTS: "api.openai.com,api.anthropic.com,generativelanguage.googleapis.com,api.deepseek.com"
+  # Optional remote S3-compatible WORM archival (credentials live in traceshark-secrets):
+  # TRACESHARK_S3_ENDPOINT: "https://s3.us-east-1.amazonaws.com"
+  # TRACESHARK_S3_BUCKET: "my-traceshark-worm"
+  # TRACESHARK_S3_REGION: "us-east-1"
+  # TRACESHARK_S3_PREFIX: "traceshark/prod/"
+  # TRACESHARK_S3_AUTO_PUSH_SECS: "30"
   RUST_LOG: "traceshark=info"

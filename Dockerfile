@@ -34,9 +34,10 @@ COPY --from=rust-builder /build/target/release/traceshark /usr/local/bin/tracesh
 USER 10001:10001
 WORKDIR /data
 VOLUME ["/data"]
-EXPOSE 8080
+EXPOSE 9740
 
-ENV TRACESHARK_BIND=0.0.0.0:8080 \
+ENV TRACESHARK_HOST=0.0.0.0 \
+    TRACESHARK_PORT=9740 \
     TRACESHARK_DATA_DIR=/data \
     RUST_LOG=traceshark=info
 

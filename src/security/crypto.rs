@@ -22,12 +22,20 @@ pub enum CryptoError {
     InvalidKey(String),
     #[error("Serialization failure during canonical hashing: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("Ledger is opened in read-only mirror mode and cannot sign new records")]
+    ReadOnlyMode,
 }
 
-/// Manages the Ed25519 signing/verifying keypair used to seal every immutable ledger record.
+/// Manages Ed25519 key material for sealing and verifying immutable ledger records.
+///
+/// Supports both:
+/// - **Read-Write Collector Mode** (`signing_key: Some(_)`): can seal new records and verify all records.
+/// - **Read-Only Local Analyzer / Mirror Mode** (`signing_key: None`): holds only the trusted remote
+///   Ed25519 public key (`ledger.key.pub`), allowing full local cryptographic verification of remotely
+///   captured logs without ever touching the remote collector's private signing key.
 #[derive(Clone)]
 pub struct LedgerSigner {
-    signing_key: SigningKey,
+    signing_key: Option<SigningKey>,
     verifying_key: VerifyingKey,
     key_id: String,
 }
@@ -46,7 +54,13 @@ impl LedgerSigner {
             let content = fs::read_to_string(key_path)?;
             let bytes = hex::decode(content.trim())
                 .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
-            return Self::from_secret_bytes(&bytes);
+            let signer = Self::from_secret_bytes(&bytes)?;
+            // Ensure companion public key exists on disk
+            let pub_path = key_path.with_extension("pub");
+            if !pub_path.exists() {
+                let _ = fs::write(pub_path, format!("{}\n", signer.public_key_hex()));
+            }
+            return Ok(signer);
         }
 
         if let Some(parent) = key_path.parent() {
@@ -68,15 +82,50 @@ impl LedgerSigner {
         let verifying_key = signing_key.verifying_key();
         let key_id = compute_key_id(&verifying_key);
 
-        // Also write public key alongside for external/offline verifiers.
         let pub_path = key_path.with_extension("pub");
         let _ = fs::write(pub_path, format!("{}\n", hex::encode(verifying_key.to_bytes())));
 
         Ok(Self {
-            signing_key,
+            signing_key: Some(signing_key),
             verifying_key,
             key_id,
         })
+    }
+
+    /// Load a public-key-only verifier from `ledger.key.pub` (used in read-only local analyzer mode).
+    pub fn load_public_only(pub_path: &Path) -> Result<Self, CryptoError> {
+        let content = fs::read_to_string(pub_path)?;
+        Self::from_public_hex(content.trim())
+    }
+
+    /// Construct a public-key-only verifier from 32-byte hex-encoded Ed25519 public key.
+    pub fn from_public_hex(hex_str: &str) -> Result<Self, CryptoError> {
+        let bytes =
+            hex::decode(hex_str.trim()).map_err(|e| CryptoError::InvalidKey(e.to_string()))?;
+        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+            CryptoError::InvalidKey("expected 32-byte Ed25519 public key".to_string())
+        })?;
+        let verifying_key = VerifyingKey::from_bytes(&arr)
+            .map_err(|e| CryptoError::InvalidKey(format!("invalid Ed25519 public key: {}", e)))?;
+        let key_id = compute_key_id(&verifying_key);
+        Ok(Self {
+            signing_key: None,
+            verifying_key,
+            key_id,
+        })
+    }
+
+    /// Create an in-memory public-only placeholder verifier without writing any private key to disk
+    /// (used for an empty `--read-only` local mirror before pinning the remote collector's key).
+    pub fn ephemeral_read_only() -> Self {
+        let sk = SigningKey::generate(&mut OsRng);
+        let vk = sk.verifying_key();
+        let key_id = compute_key_id(&vk);
+        Self {
+            signing_key: None,
+            verifying_key: vk,
+            key_id,
+        }
     }
 
     pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
@@ -87,10 +136,14 @@ impl LedgerSigner {
         let verifying_key = signing_key.verifying_key();
         let key_id = compute_key_id(&verifying_key);
         Ok(Self {
-            signing_key,
+            signing_key: Some(signing_key),
             verifying_key,
             key_id,
         })
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.signing_key.is_none()
     }
 
     pub fn key_id(&self) -> &str {
@@ -112,10 +165,14 @@ impl LedgerSigner {
         prev_hash: &str,
         frame: TraceFrame,
     ) -> Result<SealedRecord, CryptoError> {
+        let signing_key = self
+            .signing_key
+            .as_ref()
+            .ok_or(CryptoError::ReadOnlyMode)?;
         let sealed_at = Utc::now();
         let payload_hash = compute_payload_hash(&frame)?;
         let record_hash = compute_record_hash(seq, &sealed_at, prev_hash, &payload_hash);
-        let sig: Signature = self.signing_key.sign(record_hash.as_bytes());
+        let sig: Signature = signing_key.sign(record_hash.as_bytes());
         Ok(SealedRecord {
             seq,
             sealed_at,
@@ -151,7 +208,11 @@ pub fn compute_record_hash(
     let mut hasher = Sha256::new();
     hasher.update(seq.to_be_bytes());
     hasher.update(b"|");
-    hasher.update(sealed_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true).as_bytes());
+    hasher.update(
+        sealed_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            .as_bytes(),
+    );
     hasher.update(b"|");
     hasher.update(prev_hash.as_bytes());
     hasher.update(b"|");
@@ -198,8 +259,8 @@ pub fn verify_record(
             record.record_hash, recomputed_record
         ));
     }
-    let sig_bytes = hex::decode(&record.signature)
-        .map_err(|e| format!("malformed signature hex: {}", e))?;
+    let sig_bytes =
+        hex::decode(&record.signature).map_err(|e| format!("malformed signature hex: {}", e))?;
     let sig_arr: [u8; 64] = sig_bytes
         .try_into()
         .map_err(|_| "signature length must be 64 bytes".to_string())?;
@@ -276,9 +337,16 @@ mod tests {
         let mut rec = signer.seal(1, GENESIS_HASH, sample_frame()).unwrap();
         assert!(verify_record(&rec, 1, GENESIS_HASH, &signer.verifying_key()).is_ok());
 
+        // Public-key-only verifier verifies remotely sealed records without private key,
+        // and refuses sealing new records.
+        let pub_only = LedgerSigner::from_public_hex(&signer.public_key_hex()).unwrap();
+        assert!(pub_only.is_read_only());
+        assert!(verify_record(&rec, 1, GENESIS_HASH, &pub_only.verifying_key()).is_ok());
+        assert!(pub_only.seal(2, &rec.record_hash, sample_frame()).is_err());
+
         // Tamper with a single field
         rec.frame.response_text = "tampered".into();
-        let err = verify_record(&rec, 1, GENESIS_HASH, &signer.verifying_key()).unwrap_err();
+        let err = verify_record(&rec, 1, GENESIS_HASH, &pub_only.verifying_key()).unwrap_err();
         assert!(err.contains("payload tampered"));
     }
 }

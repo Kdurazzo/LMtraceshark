@@ -6,13 +6,14 @@ This guide walks through inspecting, filtering, following, analyzing, and auditi
 
 ## 1. Getting Started in 60 Seconds
 
-1. Start TraceShark with demo multi-LLM flows enabled:
+1. Start TraceShark with demo multi-LLM flows enabled (defaults to port `9740`, or pass `PORT=9800`):
    ```bash
    make run-demo
    ```
-2. Open **http://127.0.0.1:8080**.
-3. You will immediately see captured reasoning frames spanning **Anthropic Claude**, **OpenAI o3 / o3-mini**, **Google Gemini 2.5 Pro**, **DeepSeek R1**, **local Ollama Qwen3**, and **OpenTelemetry GenAI**.
-4. You can append another batch of realistic multi-LLM flows anytime by clicking **+ Demo Flows** in the top toolbar.
+2. Open **http://127.0.0.1:9740**.
+3. If `TRACESHARK_API_TOKEN` is enabled on the server, TraceShark displays a clean session-scoped Bearer token login screen (stored strictly in browser `sessionStorage` for the active tab, with a **Lock** button in the top toolbar).
+4. You will immediately see captured reasoning frames spanning **Anthropic Claude**, **OpenAI o3 / o3-mini**, **Google Gemini 2.5 Pro**, **DeepSeek R1**, **local Ollama Qwen3**, and **OpenTelemetry GenAI**.
+5. You can append another batch of realistic multi-LLM flows anytime by clicking **+ Demo Flows** in the top toolbar (hidden automatically in `--read-only` local mirror mode).
 
 ---
 
@@ -34,20 +35,20 @@ The **Trace Inspector** tab reproduces Wireshark's classic high-density 3-pane w
   - **Tool Calls & Execution Results**: Formatted JSON arguments, results, call IDs, durations, and error flags.
   - **Skills & Agentic Orchestration**: Agent name, role, nesting depth, handoff source/target, and loaded skills.
   - **LLM Model, Token Accounting & Cost**: Exact input/reasoning/output/cached token counts, visual reasoning-density bar, and USD cost estimate.
-  - **Frame, Network & Timing Envelope**: Source/destination hosts, endpoint, latency, TTFT, HTTP status, and count of scrubbed secrets.
+  - **Frame, Network & Timing Envelope**: Source/destination hosts, endpoint, latency, TTFT, HTTP status, and count of scrubbed secrets/PII.
   - **Cryptographic Integrity & Immutable Ledger Seal**: `record_hash`, `prev_hash`, `payload_hash`, `ed25519_sig`, and `signer_key_id`.
 - Hover over any field row and click **Filter** to apply that exact field/value to the Display Filter bar.
 
 ### Pane 3 (Bottom) — Payload, Bytes & Cryptographic Seal
 Switch between four inspection tabs:
 - **Canonical Frame**: Full dissected `TraceFrame` JSON.
-- **Wire Payload (Redacted)**: Original upstream LLM payload after pre-seal secret redaction.
+- **Wire Payload (Redacted)**: Original upstream LLM payload after pre-seal secret/PII redaction.
 - **Hex / ASCII**: Classic Wireshark 16-byte offset / hex / printable-ASCII byte dump of the sealed record.
 - **Immutable Seal**: Detached cryptographic envelope (`seq`, `prev_hash`, `payload_hash`, `record_hash`, `signature`, `signer_key_id`).
 
 ---
 
-## 3. Filtering with the Display Filter Bar
+## 3. Filtering & Exporting Specified Frames
 
 1. Type any Wireshark-style expression in the **Display Filter** bar (e.g. `llm.provider == "anthropic" && tokens.reasoning > 1000`).
 2. **Autocomplete**: Start typing any field name (`tok`, `rea`, `tool`, `skill`, `agent`, `llm`) to see matching fields, value types, and descriptions. Press `Tab` to insert.
@@ -55,6 +56,7 @@ Switch between four inspection tabs:
    - **Green tint**: Expression is valid and ready—press `Enter` or click **Apply**.
    - **Red tint + column banner**: Exact syntax error and column number shown immediately.
 4. **Preset Chips**: One-click presets for *Reasoning Only*, *Deep Thinking (>1k tok)*, *Tools & Skills*, *Agent Handoffs*, *Errors & 429*, *Redacted Secrets*, and *Anthropic + Gemini*.
+5. **Export Filtered Captures**: Click **Export .tslog** (NDJSON with full cryptographic envelopes) or **CSV** (formula-injection hardened summary) right in the filter bar to export the exact filtered frame slice.
 
 See [FILTER_LANGUAGE.md](FILTER_LANGUAGE.md) for all 46 fields and advanced recipes.
 
@@ -79,9 +81,10 @@ Switch to the **Statistics & I/O** tab (automatically respects your active Displ
 
 ---
 
-## 6. Auditing the Immutable Ledger & Importing Traces
+## 6. Auditing, Remote Sync & Importing Traces
 
-Switch to the **Capture & Audit** tab:
-- Click **Run Full Cryptographic Audit** (or click the green **Ledger Sealed** badge in the top toolbar) to recompute every SHA-256 hash chain link and Ed25519 signature across all `.tslog` segments on disk.
-- Use the **Multi-LLM Trace Importer Studio** to paste raw Anthropic, OpenAI, Gemini, DeepSeek, Ollama, or OTLP JSON/NDJSON payloads—or click one of the sample buttons to test live dissection and sealing immediately.
-- Copy the **Reverse Proxy Tap** or **OpenTelemetry OTLP** environment variables to start capturing live traffic from your applications.
+Switch to the **Capture, Sync & Audit** tab:
+- **Cryptographic Audit**: Click **Run Full Cryptographic Audit** (or click the green **Ledger Sealed** badge in the top toolbar) to recompute every SHA-256 hash chain link and Ed25519 signature across all `.tslog` segments on disk.
+- **Remote Storage & Local Analysis Sync**: Click **Push to Remote S3**, **Pull from Remote S3**, or **Pull from Remote Collector** to replicate immutable `.tslog` segments to/from remote storage while verifying signatures locally. See [REMOTE_STORAGE_AND_LOCAL_ANALYSIS.md](REMOTE_STORAGE_AND_LOCAL_ANALYSIS.md).
+- **Trace Importer Studio**: Paste raw Anthropic, OpenAI, Gemini, DeepSeek, Ollama, or OTLP JSON/NDJSON payloads—or click one of the sample buttons to test live dissection and sealing immediately.
+- **Live Capture Quick-Connect**: Copy the **Streaming Reverse Proxy Tap** or **OpenTelemetry OTLP** environment variables (automatically populated with your current host and port) to start capturing live traffic.
