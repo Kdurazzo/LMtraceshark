@@ -1,0 +1,38 @@
+# Copyright 2026 TraceShark Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+services:
+  traceshark:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: traceshark:local
+    container_name: traceshark
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      TRACESHARK_BIND: "0.0.0.0:8080"
+      TRACESHARK_DATA_DIR: "/data"
+      # Set a strong random token in production via .env or secret manager:
+      # TRACESHARK_API_TOKEN: "${TRACESHARK_API_TOKEN}"
+      TRACESHARK_SEED_DEMO: "${TRACESHARK_SEED_DEMO:-true}"
+      RUST_LOG: "traceshark=info"
+    volumes:
+      - traceshark_data:/data
+    tmpfs:
+      - /tmp:size=64M,noexec,nosuid,nodev
+    healthcheck:
+      test: ["CMD-SHELL", "test -x /usr/local/bin/traceshark"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  traceshark_data:
+    driver: local

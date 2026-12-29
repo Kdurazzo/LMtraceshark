@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+*.pdb
+/frontend/node_modules
+/frontend/dist/*
+!/frontend/dist/.gitkeep
+/data
+*.tslog
+*.db
+*.db-wal
+*.db-shm
+*.key
+.env
+.env.local
+.DS_Store
+*.tsbuildinfo

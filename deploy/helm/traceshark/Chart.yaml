@@ -1,0 +1,14 @@
+apiVersion: v2
+name: traceshark
+description: Wireshark-inspired LLM reasoning trace analyzer with tamper-proof immutable ledger storage
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - llm
+  - observability
+  - tracing
+  - reasoning
+  - wireshark
+sources:
+  - https://github.com/Kdurazzo/traceshark
