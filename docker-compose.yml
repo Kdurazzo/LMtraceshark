@@ -1,4 +1,4 @@
-# Copyright 2026 TraceShark Contributors
+# Copyright 2026 Ken@Durazzo.us
 # SPDX-License-Identifier: Apache-2.0
 
 services:
@@ -16,12 +16,19 @@ services:
       - ALL
     ports:
       - "127.0.0.1:${TRACESHARK_PORT:-9740}:${TRACESHARK_PORT:-9740}"
+      - "127.0.0.1:${TRACESHARK_OTLP_GRPC_PORT:-4317}:${TRACESHARK_OTLP_GRPC_PORT:-4317}"
     environment:
       TRACESHARK_HOST: "0.0.0.0"
       TRACESHARK_PORT: "${TRACESHARK_PORT:-9740}"
+      TRACESHARK_OTLP_GRPC_PORT: "${TRACESHARK_OTLP_GRPC_PORT:-4317}"
       TRACESHARK_DATA_DIR: "/data"
-      # Set a strong random token in production via .env or secret manager:
+      # Multi-user OIDC / RBAC (optional in local dev; recommended in production):
+      # TRACESHARK_OIDC_ISSUER: "https://idp.example.com"
+      # TRACESHARK_OIDC_AUDIENCE: "traceshark"
       # TRACESHARK_API_TOKEN: "${TRACESHARK_API_TOKEN}"
+      # TRACESHARK_COLLECTOR_TOKEN: "${TRACESHARK_COLLECTOR_TOKEN}"
+      # Retention & Cold-Tier Compaction:
+      TRACESHARK_RETENTION_HOT_DAYS: "${TRACESHARK_RETENTION_HOT_DAYS:-30}"
       # Optional PII redaction in addition to API key / secret redaction:
       TRACESHARK_REDACT_PII: "${TRACESHARK_REDACT_PII:-false}"
       # Optional remote S3/MinIO archival or remote collector mirror sync:

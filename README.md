@@ -1,8 +1,8 @@
 # TraceShark — LLM Reasoning Trace Analyzer
 
-**Wireshark-grade visibility, protocol dissection, display filtering, remote immutable archival, and local cryptographic analysis for multi-LLM reasoning traces, tool calls, skills, and agentic flows.**
+**Wireshark-grade visibility, protocol dissection, display filtering, multi-user OIDC/RBAC, native OTLP/gRPC (`:4317`), cold-tier retention compaction, remote immutable archival, and local cryptographic analysis for multi-LLM reasoning traces, tool calls, skills, and agentic flows.**
 
-Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+Copyright 2026 Ken@Durazzo.us. Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
 ---
 
@@ -15,94 +15,89 @@ Network engineers solved an analogous observability problem decades ago with **W
 | Wireshark Concept | TraceShark Equivalent |
 | --- | --- |
 | **Packet / Frame** | **TraceFrame** (model call, reasoning blocks, tool calls, skills, agent context, token & cost accounting) |
-| **`dumpcap` Capture Engine** | **Streaming SSE & JSON Reverse-Proxy Tap**, **OTLP/HTTP GenAI Collector**, **REST Ingest API**, and **CLI File Import** |
-| **`libwireshark` (`epan`) Dissectors** | **Multi-LLM Protocol Dissectors** (Anthropic, OpenAI Chat & Responses, Gemini, DeepSeek/Ollama, OpenTelemetry GenAI) |
+| **`dumpcap` Capture Engine** | **Streaming SSE & JSON Reverse-Proxy Tap**, **Native OTLP/gRPC (`:4317`) & OTLP/HTTP GenAI Collectors**, **REST Ingest API**, and **CLI File Import** |
+| **`libwireshark` (`epan`) Dissectors** | **Multi-LLM Protocol Dissectors** (Anthropic, OpenAI Chat & Responses, Gemini, DeepSeek/Ollama, OpenTelemetry GenAI gRPC & HTTP) |
 | **Display Filter (`dfilter`)** | **Compiled AST Display Filter DSL** (`llm.provider in {"anthropic", "gemini"} && tokens.reasoning > 1000 && tool.name contains "kubectl"`) |
 | **Follow TCP Stream** | **Follow Reasoning Flow** — end-to-end multi-LLM waterfall timeline & chronological thinking narrative |
 | **Export Specified Packets** | **Filtered Export** — download matching sealed records as `.tslog` (NDJSON), `.json`, or CSV (formula-injection hardened) |
 | **Endpoints, Conversations & I/O Graphs** | **Statistics View** — Provider/Model endpoints, Agent→Tool/Skill conversations matrix, SVG Token & Latency I/O Graph |
-| **`pcapng` Capture File** | **Tamper-Proof Immutable `.tslog` Ledger** — append-only SHA-256 hash-chained & Ed25519-signed log segments, replicable to remote S3/WORM or mirrored locally |
+| **`pcapng` Capture File** | **Tamper-Proof Immutable `.tslog` Ledger** — append-only SHA-256 hash-chained & Ed25519-signed segments, replicable to remote S3/WORM with signed Cold-Tier Anchors |
 
 ---
 
 ## Key Capabilities
 
-- **High-Performance Single Binary (Rust + Embedded React/TypeScript UI)**: Compiles into one self-contained binary with zero runtime dependencies (bundled SQLite, pure-Rust TLS via `rustls`, embedded UI via `rust-embed`). Defaults to dedicated port **`9740`** (configurable via `--port` / `TRACESHARK_PORT`) to avoid collisions with tools on `8080`.
-- **Store Remotely, Analyze Locally**: Archive immutable `.tslog` segments to **S3-compatible WORM object storage** (AWS S3, MinIO, Cloudflare R2, Ceph via built-in pure-Rust SigV4) or mirror a **remote Kubernetes TraceShark collector** into a local `--read-only` workstation analyzer verified strictly with the remote Ed25519 public key.
-- **Multi-LLM Dissection (JSON & Live SSE Streaming)**: Native support for Anthropic (`thinking` / `redacted_thinking` / `tool_use` + SSE `thinking_delta`), OpenAI (`o1`/`o3`/`o4` Responses API & Chat Completions + SSE `response.completed`), Google Gemini (`thought: true` / `thoughtsTokenCount` / `functionCall`), DeepSeek R1 & Ollama/vLLM (`reasoning_content` & inline `<think>` tags), and OpenTelemetry GenAI Semantic Conventions (`gen_ai.*`), with real TTFT capture.
-- **Wireshark-Inspired Display Filter DSL**: Full lexer, recursive-descent parser, AST evaluator, live syntax validation with column pointers, 46-field autocomplete catalog, filtered `.tslog`/CSV export, and microsecond-level filtering.
-- **Tamper-Proof & Immutable Log Storage**:
-  - **Pre-seal secret & optional PII redaction**: Automatically scrubs API keys (`sk-ant-...`, `sk-...`, `AIza...`, `Bearer`, JWTs, `x-api-key`, private keys) and optionally PII (`--redact-pii`: emails, SSNs, Luhn-checked payment cards) *before* hashing or writing to disk.
-  - **SHA-256 Hash Chain + Ed25519 Signatures**: Every sealed record cryptographically links to the previous record's hash and is signed with an Ed25519 keypair, written with `O_APPEND` + `fsync`.
-  - **Strict Append-Only API + Production UI Auth**: No `UPDATE` or `DELETE` endpoints exist; built-in constant-time Bearer token auth (`TRACESHARK_API_TOKEN`) integrates cleanly with the Web UI.
-- **Container & Kubernetes Native**: Includes hardened non-root multi-stage `Dockerfile`, `docker-compose.yml`, Kustomize manifests (`deploy/k8s/`), and Helm chart (`deploy/helm/traceshark/`) compliant with Kubernetes Pod Security Standards (`restricted`).
-- **Zero Paid GitHub Services**: All builds, tests, lints, security checks, and container packaging run locally via [`Makefile`](Makefile) with no paid GitHub Actions, CodeQL, or GitHub Advanced Security dependencies.
+- **High-Performance Single Binary (Rust + Embedded React/TypeScript UI)**: Compiles into one self-contained binary with zero runtime dependencies (bundled SQLite, pure-Rust TLS via `rustls`, embedded UI via `rust-embed`). Defaults to HTTP port **`9740`** and OTLP/gRPC port **`4317`** (both fully configurable).
+- **Multi-User OIDC & RBAC**: Verifies asymmetric OIDC JWTs (`RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `EdDSA` — blocking `alg: none` and HMAC confusion) via OIDC Discovery + JWKS caching with rotation cooldown, plus role-scoped constant-time service tokens across 4 least-privilege roles: **`Admin`**, **`Collector`**, **`Analyst`**, and **`Auditor`** (enforced consistently on HTTP, WebSocket, and OTLP/gRPC).
+- **Native OTLP/gRPC (`4317`) & OTLP/HTTP GenAI Collectors**: Accepts binary protobuf `TraceService/Export` spans from any OpenTelemetry SDK or Collector alongside OTLP/HTTP JSON, dissecting `gen_ai.*`, `openinference.*`, `traceshark.skill.*`, and `traceshark.agent.*` attributes & span events.
+- **Retention & Cold-Tier Archival Compaction**: Keeps local hot disk bounded by pruning expired rows from the derived SQLite index (`VACUUM` + WAL checkpoint) and retiring completed `.tslog` segments to cold S3/WORM storage with an **Ed25519-signed Cold-Tier Continuity Anchor** (`anchor.json`) so cryptographic verification remains unbroken.
+- **Store Remotely, Analyze Locally**: Archive immutable `.tslog` segments to **S3-compatible WORM object storage** (AWS S3, MinIO, Cloudflare R2, Ceph via built-in pure-Rust SigV4) or mirror a **remote Kubernetes TraceShark collector** into a local `--read-only` workstation analyzer verified strictly with the remote Ed25519 public key (zero private key on analyst laptops).
+- **Multi-LLM Dissection (JSON & Live SSE Streaming)**: Native support for Anthropic (`thinking` / `redacted_thinking` / `tool_use` + SSE `thinking_delta`), OpenAI (`o1`/`o3`/`o4` Responses API & Chat Completions + SSE `response.completed`), Google Gemini (`thought: true` / `thoughtsTokenCount` / `functionCall`), DeepSeek R1 & Ollama/vLLM (`reasoning_content` & inline `<think>` tags), and OpenTelemetry GenAI, with real TTFT capture.
+- **Tamper-Proof & Immutable Log Storage**: Pre-seal secret & optional PII redaction (`--redact-pii`), SHA-256 hash chaining, Ed25519 detached signatures, `O_APPEND` + `fsync`, and zero `UPDATE`/`DELETE` endpoints.
+- **Container & Kubernetes Native**: Hardened non-root multi-stage `Dockerfile`, `docker-compose.yml`, Pod-Security-`restricted` Kustomize manifests (`deploy/k8s/`), and Helm chart (`deploy/helm/traceshark/`).
+- **Zero Paid GitHub Services**: All builds, tests, lints, and container workflows run locally via [`Makefile`](Makefile).
 
 ---
 
 ## Quickstart
 
-### 1. Run Locally (Configurable Port, Default `9740`)
-
-Prerequisites: Rust toolchain (1.82+) and Node.js (20+).
+### 1. Run Locally (Default HTTP `:9740`, OTLP/gRPC `:4317`)
 
 ```bash
-# Default port 9740 (avoids localhost:8080 collisions)
+# Default HTTP port 9740 & OTLP/gRPC port 4317
 make run-demo
 
-# Or pick any custom port
-make run-demo PORT=9800
-# or directly:
-./target/release/traceshark serve --port 9800 --seed-demo
+# Or pick custom ports
+./target/release/traceshark serve --port 9800 --otlp-grpc-port 4317 --seed-demo
 ```
 
-Then open **http://127.0.0.1:9740** (or your chosen port) in your browser.
+Open **http://127.0.0.1:9740** in your browser.
 
-### 2. Store Remotely, Analyze Locally
+### 2. Enable Multi-User OIDC + RBAC
 
 ```bash
-# Pull remotely stored traces from S3/MinIO or a remote K8s TraceShark collector and analyze locally:
+traceshark serve \
+  --port 9740 \
+  --otlp-grpc-port 4317 \
+  --oidc-issuer https://idp.example.com \
+  --oidc-audience traceshark \
+  --oidc-role-claim roles \
+  --oidc-admin-groups traceshark-admin \
+  --oidc-analyst-groups traceshark-analyst \
+  --collector-token "$(openssl rand -hex 32)"
+```
+
+### 3. Store Remotely, Analyze Locally
+
+```bash
 traceshark --data-dir ./local-mirror serve --port 9741 --read-only \
   --remote-collector-url https://traceshark.prod.internal:9740 \
-  --remote-collector-token "$TRACESHARK_API_TOKEN" \
+  --remote-collector-token "$TRACESHARK_ANALYST_TOKEN" \
   --remote-pull-interval-secs 15
 ```
 
-### 3. Run with Docker Compose
+### 4. Retention & Cold-Tier Compaction
 
 ```bash
-# Default port 9740, or override with TRACESHARK_PORT=9800
-TRACESHARK_PORT=9740 docker compose up --build
+# Inspect hot index & cold-tier anchor status
+traceshark --data-dir ./data retention status
+
+# Run hot SQLite compaction + S3 cold-tier archival & signed segment retirement
+traceshark --data-dir ./data retention run \
+  --retention-hot-days 30 \
+  --retention-archive-to-s3 \
+  --retention-prune-archived-segments
 ```
 
-### 4. Deploy on Kubernetes
+### 5. Docker Compose & Kubernetes
 
 ```bash
-# Kustomize
+# Docker Compose (exposes configurable HTTP 9740 + OTLP/gRPC 4317)
+docker compose up --build
+
+# Kubernetes Kustomize or Helm
 kubectl apply -k deploy/k8s
-
-# Or Helm (custom port supported via --set config.port=9740 --set service.port=9740)
 helm install traceshark deploy/helm/traceshark --namespace traceshark --create-namespace
-```
-
-### 5. CLI Operations (`tshark`-style)
-
-```bash
-# Cryptographically verify every sealed record in the immutable ledger
-traceshark --data-dir ./data verify
-
-# Query the ledger from the terminal using Wireshark-style display filters
-traceshark --data-dir ./data filter 'llm.provider == "anthropic" && tokens.reasoning > 1000'
-
-# Push immutable segments to remote S3/WORM storage, or pull & verify locally
-traceshark --data-dir ./data remote push
-traceshark --data-dir ./local-mirror remote pull --source s3
-
-# Dissect, redact, and seal a local trace file (JSON / NDJSON / OTLP)
-traceshark --data-dir ./data ingest ./captured-traces.jsonl --redact-pii
-
-# Deterministically rebuild the SQLite search index from immutable .tslog segments
-traceshark --data-dir ./data reindex
 ```
 
 ---
@@ -112,17 +107,17 @@ traceshark --data-dir ./data reindex
 | Guide | Description |
 | --- | --- |
 | [Architecture & Language Analysis](docs/ARCHITECTURE_AND_LANGUAGE_ANALYSIS.md) | Engineering evaluation of Rust vs Go vs C++ vs Python + Wireshark software architecture mapping |
-| [Remote Storage & Local Analysis](docs/REMOTE_STORAGE_AND_LOCAL_ANALYSIS.md) | Storing captured logs in S3/WORM or Kubernetes while analyzing & verifying locally in read-only mode |
+| [Remote Storage & Local Analysis](docs/REMOTE_STORAGE_AND_LOCAL_ANALYSIS.md) | S3/WORM archival, Remote Collector mirroring, and Cold-Tier Retention Compaction |
 | [Display Filter Language Reference](docs/FILTER_LANGUAGE.md) | Full syntax, operators, 46-field catalog, and real-world LLM debugging recipes |
-| [Multi-LLM Integration Guide](docs/MULTI_LLM_INTEGRATION.md) | Connecting Anthropic, OpenAI, Gemini, DeepSeek, Ollama/vLLM (JSON & SSE streaming), and OpenTelemetry GenAI |
-| [Security & Immutability Architecture](docs/SECURITY_AND_IMMUTABILITY.md) | SHA-256 hash chaining, Ed25519 sealing, key pinning, secret/PII redaction, SSRF & formula-injection defenses |
-| [Installation & Deployment Guide](docs/INSTALLATION_AND_DEPLOYMENT.md) | Source builds, custom ports, Docker, Docker Compose, Kubernetes (Kustomize & Helm), TLS, and backup procedures |
-| [User Guide](docs/USER_GUIDE.md) | Step-by-step walkthrough of the 3-pane Inspector, Reasoning Flows, Export, Remote Sync, Statistics, and Auditing |
+| [Multi-LLM Integration Guide](docs/MULTI_LLM_INTEGRATION.md) | Anthropic, OpenAI, Gemini, DeepSeek, Ollama/vLLM (JSON & SSE), OTLP/gRPC (`4317`), and OTLP/HTTP |
+| [Security & Immutability Architecture](docs/SECURITY_AND_IMMUTABILITY.md) | OIDC/RBAC, SHA-256 hash chaining, Ed25519 sealing, Cold-Tier Anchors, secret/PII redaction, and threat model |
+| [Installation & Deployment Guide](docs/INSTALLATION_AND_DEPLOYMENT.md) | Source builds, custom ports, OIDC/RBAC, OTLP/gRPC, Retention, Docker, Compose, Kustomize, and Helm |
+| [User Guide](docs/USER_GUIDE.md) | Step-by-step walkthrough of the 3-pane Inspector, Flows, Export, RBAC Sign-In, Remote Sync, Retention, and Auditing |
 | [Security Policy](SECURITY.md) | Vulnerability reporting and secure deployment posture |
 
 ---
 
 ## License
 
-Copyright 2026 TraceShark Contributors.
+Copyright 2026 Ken@Durazzo.us.
 Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

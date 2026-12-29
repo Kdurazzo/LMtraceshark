@@ -12,5 +12,9 @@ spec:
       port: 9740
       targetPort: http
       protocol: TCP
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+      protocol: TCP
   selector:
     app.kubernetes.io/name: traceshark

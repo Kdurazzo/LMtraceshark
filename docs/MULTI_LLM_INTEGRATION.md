@@ -96,16 +96,30 @@ export OLLAMA_HOST="http://127.0.0.1:9740/proxy/ollama"
 
 ---
 
-## Ingestion Mode 2: OpenTelemetry OTLP/HTTP GenAI Collector
+## Ingestion Mode 2: OpenTelemetry OTLP/gRPC (`:4317`) & OTLP/HTTP GenAI Collectors
 
-Point any OpenTelemetry-instrumented agent (LangGraph, CrewAI, AutoGen, OpenInference, Traceloop, or custom OTel SDKs) to TraceShark's OTLP/HTTP JSON endpoint:
+TraceShark natively exposes **both** standard OpenTelemetry trace transports out of the box:
+
+### Option A: Native OTLP/gRPC (`TraceService/Export`, default port `4317`)
+
+Configure any OpenTelemetry SDK (Python, Go, Node.js, Rust, Java) or OpenTelemetry Collector to export binary protobuf spans directly to TraceShark's gRPC listener (configurable via `--otlp-grpc-port` / `TRACESHARK_OTLP_GRPC_PORT`; set `0` to disable):
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4317"
+export OTEL_EXPORTER_OTLP_PROTOCOL="grpc"
+
+# When OIDC/RBAC is enabled, pass a Collector or Admin token (or OIDC JWT) via gRPC metadata:
+export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer $TRACESHARK_COLLECTOR_TOKEN"
+```
+
+### Option B: OTLP/HTTP JSON (`/otlp/v1/traces`)
 
 ```bash
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="http://127.0.0.1:9740/otlp/v1/traces"
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/json"
 ```
 
-Recognized span attributes include:
+Recognized span attributes (both gRPC protobuf and HTTP JSON) include:
 - `gen_ai.system`, `gen_ai.request.model`, `gen_ai.response.model`
 - `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.reasoning_tokens`, `gen_ai.usage.cached_tokens`
 - `gen_ai.reasoning`, `gen_ai.completion`, `gen_ai.tool.name`, `gen_ai.tool.arguments`, `gen_ai.tool.result`

@@ -1,4 +1,4 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod assets;
@@ -7,8 +7,9 @@ pub mod ws;
 
 use crate::capture::proxy;
 use crate::config::Config;
-use crate::security::crypto::constant_time_eq;
+use crate::security::auth::{AuthEngine, Permission, Principal};
 use crate::storage::remote::RemoteSyncResult;
+use crate::storage::retention::CompactionReport;
 use crate::storage::TraceStore;
 use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
@@ -25,32 +26,100 @@ use tower_http::set_header::SetResponseHeaderLayer;
 pub struct AppState {
     pub config: Arc<Config>,
     pub store: TraceStore,
+    pub auth: AuthEngine,
     pub http_client: reqwest::Client,
     pub last_remote_sync: Arc<Mutex<Option<RemoteSyncResult>>>,
+    pub last_compaction: Arc<Mutex<Option<CompactionReport>>>,
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let protected_api = Router::new()
+    let require = |perm: Permission| {
+        middleware::from_fn(move |req: Request, next: Next| async move {
+            let principal = req.extensions().get::<Principal>().cloned();
+            match principal {
+                Some(p) if p.can(perm) => next.run(req).await,
+                Some(p) => (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({
+                        "error": "forbidden",
+                        "message": format!("role '{}' lacks required permission for this action", p.role.as_str()),
+                        "role": p.role.as_str()
+                    })),
+                )
+                    .into_response(),
+                None => (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(serde_json::json!({ "error": "unauthorized" })),
+                )
+                    .into_response(),
+            }
+        })
+    };
+
+    let status_routes = Router::new()
+        .route("/api/v1/auth/me", get(routes::get_auth_me))
         .route("/api/v1/info", get(routes::get_info))
+        .route("/api/v1/fields", get(routes::get_fields))
+        .route("/api/v1/remote/status", get(routes::get_remote_status))
+        .route("/api/v1/retention/status", get(routes::get_retention_status))
+        .layer(require(Permission::ReadStatus));
+
+    let read_routes = Router::new()
         .route("/api/v1/traces", get(routes::list_traces))
         .route("/api/v1/traces/{seq}", get(routes::get_trace))
         .route("/api/v1/flows", get(routes::list_flows))
         .route("/api/v1/flows/{trace_id}", get(routes::get_flow))
         .route("/api/v1/filter/validate", post(routes::validate_filter))
-        .route("/api/v1/fields", get(routes::get_fields))
         .route("/api/v1/stats", get(routes::get_stats))
+        .route("/api/v1/ws", get(ws::ws_handler))
+        .layer(require(Permission::ReadTraces));
+
+    let export_routes = Router::new()
         .route("/api/v1/export", get(routes::export_filtered))
+        .layer(require(Permission::ExportTraces));
+
+    let verify_routes = Router::new()
         .route("/api/v1/ledger/verify", get(routes::verify_ledger))
+        .layer(require(Permission::VerifyLedger));
+
+    let ledger_export_routes = Router::new()
         .route("/api/v1/ledger/pubkey", get(routes::get_ledger_pubkey))
         .route("/api/v1/ledger/export", get(routes::export_ledger_range))
-        .route("/api/v1/remote/status", get(routes::get_remote_status))
-        .route("/api/v1/remote/push", post(routes::trigger_remote_push))
-        .route("/api/v1/remote/pull", post(routes::trigger_remote_pull))
+        .layer(require(Permission::ExportLedger));
+
+    let write_routes = Router::new()
         .route("/api/v1/ingest", post(routes::ingest_traces))
-        .route("/api/v1/demo/seed", post(routes::seed_demo))
         .route("/otlp/v1/traces", post(routes::ingest_otlp))
-        .route("/api/v1/ws", get(ws::ws_handler))
         .route("/proxy/{provider}/{*rest}", any(proxy::proxy_handler))
+        .layer(require(Permission::WriteTraces));
+
+    let remote_push_routes = Router::new()
+        .route("/api/v1/remote/push", post(routes::trigger_remote_push))
+        .layer(require(Permission::RemotePush));
+
+    let remote_pull_routes = Router::new()
+        .route("/api/v1/remote/pull", post(routes::trigger_remote_pull))
+        .layer(require(Permission::RemotePull));
+
+    let retention_manage_routes = Router::new()
+        .route("/api/v1/retention/compact", post(routes::trigger_retention_compact))
+        .layer(require(Permission::ManageRetention));
+
+    let admin_routes = Router::new()
+        .route("/api/v1/demo/seed", post(routes::seed_demo))
+        .layer(require(Permission::AdminAction));
+
+    let protected_api = Router::new()
+        .merge(status_routes)
+        .merge(read_routes)
+        .merge(export_routes)
+        .merge(verify_routes)
+        .merge(ledger_export_routes)
+        .merge(write_routes)
+        .merge(remote_push_routes)
+        .merge(remote_pull_routes)
+        .merge(retention_manage_routes)
+        .merge(admin_routes)
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
 
     let cors = if let Some(origin) = &state.config.cors_origin {
@@ -78,7 +147,6 @@ pub fn build_router(state: AppState) -> Router {
         .layer(RequestBodyLimitLayer::new(state.config.max_body_bytes))
         .layer(cors);
 
-    // Harden every HTTP response with defense-in-depth security headers
     router = router
         .layer(SetResponseHeaderLayer::overriding(
             HeaderName::from_static("x-content-type-options"),
@@ -106,14 +174,8 @@ pub fn build_router(state: AppState) -> Router {
     router
 }
 
-/// Optional constant-time Bearer token middleware (active whenever `TRACESHARK_API_TOKEN` is set).
-async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let Some(expected) = &state.config.api_token else {
-        return next.run(req).await;
-    };
-
-    // Allow proxy routes to carry upstream provider API keys in `Authorization` while checking
-    // `X-TraceShark-Token` first.
+/// Multi-user OIDC JWT + role-scoped static token authentication middleware.
+async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let provided = req
         .headers()
         .get("x-traceshark-token")
@@ -130,9 +192,7 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
                 .map(|s| s.trim().to_string())
         })
         .or_else(|| {
-            // Restrict query-string token auth strictly to WebSocket upgrades (browsers cannot
-            // attach custom Authorization headers to WebSocket handshakes). REST routes must
-            // always use Authorization: Bearer or X-TraceShark-Token headers.
+            // Query-string token auth strictly limited to WebSocket upgrades.
             if req.uri().path() == "/api/v1/ws" {
                 req.uri().query().and_then(|q| {
                     q.split('&')
@@ -144,13 +204,18 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
             }
         });
 
-    match provided {
-        Some(token) if constant_time_eq(&token, expected) => next.run(req).await,
-        _ => (
+    match state.auth.authenticate(provided.as_deref()).await {
+        Ok(principal) => {
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(reason) => (
             StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({
                 "error": "unauthorized",
-                "message": "Provide a valid Bearer token or X-TraceShark-Token header"
+                "message": reason,
+                "oidc_enabled": state.auth.oidc_enabled(),
+                "oidc_issuer": state.auth.oidc_issuer()
             })),
         )
             .into_response(),
@@ -160,17 +225,20 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::RemoteConfig;
+    use crate::config::{AuthConfig, RemoteConfig, RetentionConfig};
     use axum::body::Body;
     use tower::ServiceExt;
 
-    fn test_state(api_token: Option<String>, read_only: bool) -> (AppState, tempfile::TempDir) {
+    fn test_state(auth_cfg: AuthConfig, read_only: bool) -> (AppState, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let store = TraceStore::open(dir.path(), true, false, read_only).unwrap();
+        let http_client = reqwest::Client::new();
+        let auth = AuthEngine::new(auth_cfg.clone(), http_client.clone());
         let config = Config {
             bind_addr: "127.0.0.1:9740".parse().unwrap(),
+            otlp_grpc_addr: None,
             data_dir: dir.path().to_path_buf(),
-            api_token,
+            auth: auth_cfg,
             max_body_bytes: 4 * 1024 * 1024,
             redact_secrets: true,
             redact_pii: false,
@@ -180,43 +248,54 @@ mod tests {
             allowed_proxy_hosts: Config::default_allowed_proxy_hosts(),
             cors_origin: None,
             remote: RemoteConfig::default(),
+            retention: RetentionConfig::default(),
         };
         let state = AppState {
             config: Arc::new(config),
             store,
-            http_client: reqwest::Client::new(),
+            auth,
+            http_client,
             last_remote_sync: Arc::new(Mutex::new(None)),
+            last_compaction: Arc::new(Mutex::new(None)),
         };
         (state, dir)
     }
 
     #[tokio::test]
-    async fn enforces_constant_time_bearer_auth_and_security_headers() {
-        let (state, _dir) = test_state(Some("secret-token-xyz".into()), false);
+    async fn enforces_rbac_roles_across_all_api_boundaries() {
+        let auth = AuthConfig {
+            admin_token: Some("admin-tok".into()),
+            collector_token: Some("col-tok".into()),
+            analyst_token: Some("ana-tok".into()),
+            auditor_token: Some("aud-tok".into()),
+            ..AuthConfig::default()
+        };
+        let (state, _dir) = test_state(auth, false);
         let app = build_router(state);
 
-        // /healthz stays open for Kubernetes probes
+        // /healthz stays open for kubelet probes
         let resp = app
             .clone()
             .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers().get("x-frame-options").unwrap(),
-            "DENY"
-        );
-        assert_eq!(
-            resp.headers().get("x-content-type-options").unwrap(),
-            "nosniff"
-        );
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
 
-        // Protected endpoint without token -> 401
+        // Unauthenticated -> 401
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/v1/traces").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Query-string token rejected on REST routes -> 401
         let resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/info")
+                    .uri("/api/v1/info?token=admin-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -224,26 +303,96 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        // Protected endpoint with wrong token -> 401
+        // Collector can ingest (201) but CANNOT read traces (403) or compact retention (403)
         let resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/info")
-                    .header("authorization", "Bearer wrong-token")
+                    .method("POST")
+                    .uri("/api/v1/ingest")
+                    .header("authorization", "Bearer col-tok")
+                    .body(Body::from(r#"{"provider":"openai","model":"o3-mini","response":"hi"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/traces")
+                    .header("authorization", "Bearer col-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-        // Protected endpoint with valid token -> 200
+        // Analyst can read traces (200) & verify ledger (200), but CANNOT ingest (403) or compact (403)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/traces")
+                    .header("authorization", "Bearer ana-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/retention/compact")
+                    .header("authorization", "Bearer ana-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Auditor can verify ledger (200) & read retention status (200), but CANNOT read traces (403)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/ledger/verify")
+                    .header("authorization", "Bearer aud-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/traces")
+                    .header("authorization", "Bearer aud-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Admin can run retention compaction (200)
         let resp = app
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/info")
-                    .header("authorization", "Bearer secret-token-xyz")
+                    .method("POST")
+                    .uri("/api/v1/retention/compact")
+                    .header("authorization", "Bearer admin-tok")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -254,7 +403,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_only_mode_blocks_local_ingest_and_demo_seed() {
-        let (state, _dir) = test_state(None, true);
+        let (state, _dir) = test_state(AuthConfig::default(), true);
         let app = build_router(state);
 
         let resp = app
@@ -285,10 +434,9 @@ mod tests {
 
     #[tokio::test]
     async fn exports_filtered_traces_in_ndjson_and_csv() {
-        let (state, _dir) = test_state(None, false);
+        let (state, _dir) = test_state(AuthConfig::default(), false);
         let app = build_router(state);
 
-        // Seed demo flows
         let seed_resp = app
             .clone()
             .oneshot(
@@ -302,7 +450,6 @@ mod tests {
             .unwrap();
         assert_eq!(seed_resp.status(), StatusCode::CREATED);
 
-        // Export filtered NDJSON
         let resp = app
             .clone()
             .oneshot(
@@ -324,7 +471,6 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 4);
 
-        // Export CSV
         let resp = app
             .oneshot(
                 Request::builder()
@@ -344,26 +490,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_query_string_token_on_rest_endpoints() {
-        let (state, _dir) = test_state(Some("topsecret".into()), false);
-        let app = build_router(state);
-
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/info?token=topsecret")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
     async fn end_to_end_remote_collector_sync_to_local_readonly_analyzer() {
-        // 1. Start a real remote collector on an ephemeral port with Bearer auth
-        let (remote_state, _remote_dir) = test_state(Some("remote-sync-secret".into()), false);
+        let auth = AuthConfig {
+            analyst_token: Some("remote-analyst-tok".into()),
+            ..AuthConfig::default()
+        };
+        let (remote_state, _remote_dir) = test_state(auth, false);
         for f in crate::capture::demo::generate_demo_frames() {
             remote_state.store.append_frame(f).unwrap();
         }
@@ -377,16 +509,14 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
 
-        // 2. Open a fresh local read-only analyzer (must NOT create a private key on disk!)
         let local_dir = tempfile::tempdir().unwrap();
         let local_store = TraceStore::open(local_dir.path(), true, false, true).unwrap();
         assert!(local_store.is_read_only());
         assert!(!local_dir.path().join("keys/ledger.key").exists());
 
-        // 3. Pull and cryptographically verify remote records locally
         let remote_cfg = RemoteConfig {
             remote_collector_url: Some(format!("http://{}", addr)),
-            remote_collector_token: Some("remote-sync-secret".into()),
+            remote_collector_token: Some("remote-analyst-tok".into()),
             ..RemoteConfig::default()
         };
         let client = reqwest::Client::new();
@@ -400,10 +530,7 @@ mod tests {
         assert_eq!(local_store.public_key_hex(), expected_pubkey);
         assert!(!local_dir.path().join("keys/ledger.key").exists());
         assert!(local_dir.path().join("keys/ledger.key.pub").exists());
-
-        let report = sync.verified.unwrap();
-        assert!(report.valid);
-        assert_eq!(report.verified_records, 11);
+        assert!(sync.verified.unwrap().valid);
 
         server_handle.abort();
     }

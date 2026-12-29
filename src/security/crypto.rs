@@ -1,4 +1,4 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::model::{SealedRecord, TraceFrame};
@@ -184,6 +184,32 @@ impl LedgerSigner {
             frame,
         })
     }
+
+    /// Sign an arbitrary canonical digest (e.g. a Cold-Tier Continuity Anchor) with Ed25519.
+    pub fn sign_bytes(&self, msg: &[u8]) -> Result<String, CryptoError> {
+        let signing_key = self
+            .signing_key
+            .as_ref()
+            .ok_or(CryptoError::ReadOnlyMode)?;
+        let sig: Signature = signing_key.sign(msg);
+        Ok(hex::encode(sig.to_bytes()))
+    }
+}
+
+/// Verify a hex-encoded Ed25519 detached signature over `msg`.
+pub fn verify_detached_sig(
+    msg: &[u8],
+    sig_hex: &str,
+    verifying_key: &VerifyingKey,
+) -> Result<(), String> {
+    let sig_bytes = hex::decode(sig_hex).map_err(|e| format!("malformed signature hex: {}", e))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "signature length must be 64 bytes".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    verifying_key
+        .verify(msg, &sig)
+        .map_err(|_| "Ed25519 signature verification failed".to_string())
 }
 
 pub fn compute_key_id(vk: &VerifyingKey) -> String {

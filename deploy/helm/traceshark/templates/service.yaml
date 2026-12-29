@@ -11,6 +11,12 @@ spec:
       port: {{ .Values.service.port }}
       targetPort: http
       protocol: TCP
+    {{- if gt (int .Values.config.otlpGrpcPort) 0 }}
+    - name: otlp-grpc
+      port: {{ .Values.service.otlpGrpcPort }}
+      targetPort: otlp-grpc
+      protocol: TCP
+    {{- end }}
   selector:
     app.kubernetes.io/name: {{ include "traceshark.name" . }}
     app.kubernetes.io/instance: {{ .Release.Name }}

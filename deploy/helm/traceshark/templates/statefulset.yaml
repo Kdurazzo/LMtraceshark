@@ -33,11 +33,18 @@ spec:
             - name: http
               containerPort: {{ .Values.config.port }}
               protocol: TCP
+            {{- if gt (int .Values.config.otlpGrpcPort) 0 }}
+            - name: otlp-grpc
+              containerPort: {{ .Values.config.otlpGrpcPort }}
+              protocol: TCP
+            {{- end }}
           env:
             - name: TRACESHARK_HOST
               value: "0.0.0.0"
             - name: TRACESHARK_PORT
               value: {{ .Values.config.port | quote }}
+            - name: TRACESHARK_OTLP_GRPC_PORT
+              value: {{ .Values.config.otlpGrpcPort | quote }}
             - name: TRACESHARK_DATA_DIR
               value: "/data"
             - name: TRACESHARK_MAX_BODY_BYTES
@@ -50,8 +57,44 @@ spec:
               value: {{ .Values.config.allowedProxyHosts | quote }}
             - name: TRACESHARK_SEED_DEMO
               value: {{ .Values.config.seedDemo | quote }}
+            - name: TRACESHARK_RETENTION_HOT_DAYS
+              value: {{ .Values.retention.hotDays | quote }}
+            - name: TRACESHARK_RETENTION_MAX_HOT_RECORDS
+              value: {{ .Values.retention.maxHotRecords | quote }}
+            - name: TRACESHARK_RETENTION_COMPACT_INTERVAL_SECS
+              value: {{ .Values.retention.compactIntervalSecs | quote }}
+            - name: TRACESHARK_RETENTION_ARCHIVE_TO_S3
+              value: {{ .Values.retention.archiveToS3 | quote }}
+            - name: TRACESHARK_RETENTION_PRUNE_ARCHIVED_SEGMENTS
+              value: {{ .Values.retention.pruneArchivedSegments | quote }}
             - name: RUST_LOG
               value: {{ .Values.config.logLevel | quote }}
+            {{- if .Values.oidc.issuer }}
+            - name: TRACESHARK_OIDC_ISSUER
+              value: {{ .Values.oidc.issuer | quote }}
+            - name: TRACESHARK_OIDC_ROLE_CLAIM
+              value: {{ .Values.oidc.roleClaim | quote }}
+            - name: TRACESHARK_OIDC_ADMIN_GROUPS
+              value: {{ .Values.oidc.adminGroups | quote }}
+            - name: TRACESHARK_OIDC_ANALYST_GROUPS
+              value: {{ .Values.oidc.analystGroups | quote }}
+            - name: TRACESHARK_OIDC_COLLECTOR_GROUPS
+              value: {{ .Values.oidc.collectorGroups | quote }}
+            - name: TRACESHARK_OIDC_AUDITOR_GROUPS
+              value: {{ .Values.oidc.auditorGroups | quote }}
+            {{- if .Values.oidc.audience }}
+            - name: TRACESHARK_OIDC_AUDIENCE
+              value: {{ .Values.oidc.audience | quote }}
+            {{- end }}
+            {{- if .Values.oidc.jwksUri }}
+            - name: TRACESHARK_OIDC_JWKS_URI
+              value: {{ .Values.oidc.jwksUri | quote }}
+            {{- end }}
+            {{- if .Values.oidc.defaultRole }}
+            - name: TRACESHARK_OIDC_DEFAULT_ROLE
+              value: {{ .Values.oidc.defaultRole | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.remote.s3Endpoint }}
             - name: TRACESHARK_S3_ENDPOINT
               value: {{ .Values.remote.s3Endpoint | quote }}

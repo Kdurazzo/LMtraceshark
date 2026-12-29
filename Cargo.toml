@@ -1,9 +1,9 @@
 [package]
 name = "traceshark"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
-description = "Wireshark-inspired LLM reasoning trace analyzer with tamper-proof immutable ledger storage"
+description = "Wireshark-inspired LLM reasoning trace analyzer with OIDC/RBAC, OTLP/gRPC, cold-tier retention, and tamper-proof immutable ledger storage"
 license = "Apache-2.0"
 repository = "https://github.com/Kdurazzo/traceshark"
 readme = "README.md"
@@ -19,7 +19,10 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
+jsonwebtoken = "9"
 mime_guess = "2"
+opentelemetry-proto = { version = "0.28", default-features = false, features = ["gen-tonic", "trace"] }
+prost = "0.13"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -31,6 +34,7 @@ sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "limit", "trace", "set-header"] }
 tracing = "0.1"

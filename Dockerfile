@@ -1,4 +1,4 @@
-# Copyright 2026 TraceShark Contributors
+# Copyright 2026 Ken@Durazzo.us
 # SPDX-License-Identifier: Apache-2.0
 #
 # Multi-stage hardened container build:
@@ -34,10 +34,11 @@ COPY --from=rust-builder /build/target/release/traceshark /usr/local/bin/tracesh
 USER 10001:10001
 WORKDIR /data
 VOLUME ["/data"]
-EXPOSE 9740
+EXPOSE 9740 4317
 
 ENV TRACESHARK_HOST=0.0.0.0 \
     TRACESHARK_PORT=9740 \
+    TRACESHARK_OTLP_GRPC_PORT=4317 \
     TRACESHARK_DATA_DIR=/data \
     RUST_LOG=traceshark=info
 

@@ -1,4 +1,4 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::model::SealedRecord;
@@ -28,6 +28,7 @@ pub enum IndexError {
 /// The immutable `.tslog` ledger is always the authoritative source of truth;
 /// this index exists strictly for fast querying and can be deterministically rebuilt.
 pub struct TraceIndex {
+    db_path: std::path::PathBuf,
     conn: Mutex<Connection>,
 }
 
@@ -67,8 +68,55 @@ impl TraceIndex {
             "#,
         )?;
         Ok(Self {
+            db_path: db_path.to_path_buf(),
             conn: Mutex::new(conn),
         })
+    }
+
+    pub fn file_bytes(&self) -> u64 {
+        let mut total = std::fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
+        for suffix in ["-wal", "-shm"] {
+            let mut p = self.db_path.as_os_str().to_os_string();
+            p.push(suffix);
+            total += std::fs::metadata(Path::new(&p)).map(|m| m.len()).unwrap_or(0);
+        }
+        total
+    }
+
+    /// Prune expired/excess rows from the derived hot SQLite index and reclaim disk space via
+    /// WAL checkpoint + `VACUUM`. Never touches the immutable `.tslog` ledger segments.
+    pub fn compact_hot_cache(
+        &self,
+        cutoff_ms: Option<i64>,
+        max_rows: Option<u64>,
+    ) -> Result<u64, IndexError> {
+        let conn = self.conn.lock().map_err(|_| IndexError::LockPoisoned)?;
+        let mut pruned = 0u64;
+
+        if let Some(cut) = cutoff_ms {
+            let n = conn.execute("DELETE FROM traces WHERE timestamp_ms < ?1", params![cut])?;
+            pruned += n as u64;
+        }
+
+        if let Some(limit) = max_rows {
+            if limit > 0 {
+                let n = conn.execute(
+                    r#"
+                    DELETE FROM traces
+                    WHERE seq NOT IN (
+                        SELECT seq FROM traces ORDER BY seq DESC LIMIT ?1
+                    )
+                    "#,
+                    params![limit as i64],
+                )?;
+                pruned += n as u64;
+            }
+        }
+
+        if pruned > 0 {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+        }
+        Ok(pruned)
     }
 
     pub fn insert(&self, rec: &SealedRecord) -> Result<(), IndexError> {

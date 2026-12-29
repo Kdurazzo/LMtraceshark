@@ -34,6 +34,9 @@ spec:
             - name: http
               containerPort: 9740
               protocol: TCP
+            - name: otlp-grpc
+              containerPort: 4317
+              protocol: TCP
           envFrom:
             - configMapRef:
                 name: traceshark-config

@@ -1,13 +1,15 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 import type {
+  CompactionReport,
   FieldDescriptor,
   FilterValidation,
   FlowDetailResponse,
   LedgerVerificationReport,
   RemoteStatus,
   RemoteSyncResult,
+  RetentionStatus,
   SealedRecord,
   ServerInfo,
   StatsResponse,
@@ -119,6 +121,14 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ source: source ?? null }),
     }),
+
+  getRetentionStatus: () =>
+    fetchJson<{ status: RetentionStatus; last_compaction?: CompactionReport | null }>(
+      "/api/v1/retention/status",
+    ),
+
+  triggerCompaction: () =>
+    fetchJson<CompactionReport>("/api/v1/retention/compact", { method: "POST" }),
 
   seedDemo: () =>
     fetchJson<{ seeded: number; seqs: number[]; head_hash: string }>("/api/v1/demo/seed", {

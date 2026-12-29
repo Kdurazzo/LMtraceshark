@@ -1,12 +1,14 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import type {
+  CompactionReport,
   LedgerVerificationReport,
   RemoteStatus,
   RemoteSyncResult,
+  RetentionStatus,
   ServerInfo,
 } from "../types";
 
@@ -139,13 +141,38 @@ export function CaptureAuditView({
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
+  const [retentionStatus, setRetentionStatus] = useState<RetentionStatus | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [compactMessage, setCompactMessage] = useState<string | null>(null);
+
   const refreshRemoteStatus = () => {
     api.getRemoteStatus().then(setRemoteStatus).catch(() => {});
+    api
+      .getRetentionStatus()
+      .then((res) => setRetentionStatus(res.status))
+      .catch(() => {});
   };
 
   useEffect(() => {
     refreshRemoteStatus();
   }, []);
+
+  const handleCompaction = async () => {
+    setCompacting(true);
+    setCompactMessage(null);
+    try {
+      const rep: CompactionReport = await api.triggerCompaction();
+      setCompactMessage(
+        `Compacted hot index (${rep.hot_rows_pruned} row(s) pruned, SQLite ${(rep.sqlite_bytes_after / 1024).toFixed(1)} KiB)${rep.cold_segments_retired.length ? ` · Retired ${rep.cold_segments_retired.length} cold segment(s)` : ""}`,
+      );
+      refreshRemoteStatus();
+      onIngested();
+    } catch (err) {
+      setCompactMessage(`Error: ${(err as Error).message}`);
+    } finally {
+      setCompacting(false);
+    }
+  };
 
   const handleIngest = async () => {
     setIngesting(true);
@@ -289,7 +316,10 @@ export function CaptureAuditView({
           </div>
           <div className="kv-row">
             <span className="kv-key">listen_addr:</span>
-            <span className="kv-val">{info?.bind_addr ?? "127.0.0.1:9740"}</span>
+            <span className="kv-val">
+              HTTP {info?.bind_addr ?? "127.0.0.1:9740"}
+              {info?.otlp_grpc_addr ? ` · OTLP/gRPC ${info.otlp_grpc_addr}` : ""}
+            </span>
           </div>
           <div className="kv-row">
             <span className="kv-key">pre_seal_redaction:</span>
@@ -298,12 +328,99 @@ export function CaptureAuditView({
             </span>
           </div>
           <div className="kv-row">
-            <span className="kv-key">api_authentication:</span>
+            <span className="kv-key">rbac_auth:</span>
             <span className="kv-val">
-              {info?.auth_enabled ? "ENFORCED (Bearer / X-TraceShark-Token)" : "LOCAL DEV MODE"}
+              {info?.oidc_enabled
+                ? `OIDC (${info.oidc_issuer ?? "JWKS"}) · Role: ${info.principal?.role ?? "—"}`
+                : info?.auth_enabled
+                  ? `RBAC Token · Role: ${info.principal?.role ?? "—"}`
+                  : "LOCAL DEV (ADMIN)"}
             </span>
           </div>
         </div>
+      </section>
+
+      {/* Retention & Cold-Tier Archival Compaction */}
+      <section className="section-card">
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            marginBottom: 10,
+          }}
+        >
+          <div>
+            <h2 style={{ marginBottom: 3 }}>Retention &amp; Cold-Tier Archival Compaction</h2>
+            <span style={{ color: "var(--ink-secondary)", fontSize: 12 }}>
+              Prunes expired hot SQLite cache rows (`VACUUM`) and retires completed `.tslog`
+              segments to cold S3/WORM storage with an Ed25519-signed Cold-Tier Continuity Anchor.
+            </span>
+          </div>
+          <button
+            id="btn-run-compaction"
+            className="btn"
+            disabled={
+              compacting ||
+              Boolean(info?.read_only) ||
+              (info?.principal != null && info.principal.role !== "admin")
+            }
+            onClick={handleCompaction}
+          >
+            {compacting ? "Compacting..." : "Run Retention Compaction"}
+          </button>
+        </div>
+
+        {retentionStatus && (
+          <div className="kv-grid">
+            <div className="kv-row">
+              <span className="kv-key">hot_policy:</span>
+              <span className="kv-val">
+                {retentionStatus.hot_days > 0 ? `${retentionStatus.hot_days}d` : "unlimited"} ·{" "}
+                {retentionStatus.max_hot_records > 0
+                  ? `max ${retentionStatus.max_hot_records} rows`
+                  : "no row cap"}
+              </span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">hot_sqlite_index:</span>
+              <span className="kv-val">
+                {retentionStatus.hot_indexed_records.toLocaleString()} rows ·{" "}
+                {(retentionStatus.sqlite_index_bytes / 1024).toFixed(1)} KiB
+              </span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">local_tslog_segments:</span>
+              <span className="kv-val">
+                {retentionStatus.local_segment_count} segment(s) ·{" "}
+                {(retentionStatus.local_ledger_bytes / 1024).toFixed(1)} KiB
+              </span>
+            </div>
+            <div className="kv-row">
+              <span className="kv-key">cold_tier_anchor:</span>
+              <span className="kv-val">
+                {retentionStatus.cold_anchor
+                  ? `Retired ≤ #${retentionStatus.cold_anchor.retired_up_to_seq} (${retentionStatus.cold_anchor.cold_backend})`
+                  : "None (full chain hot locally)"}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {compactMessage && (
+          <div
+            className="mono"
+            style={{
+              marginTop: 8,
+              fontSize: 11.5,
+              color: compactMessage.startsWith("Error") ? "var(--err)" : "var(--ok)",
+            }}
+          >
+            {compactMessage}
+          </div>
+        )}
       </section>
 
       {/* Remote Ledger Storage & Local Analysis Sync */}
@@ -518,10 +635,17 @@ export OLLAMA_HOST="${origin}/proxy/ollama"
           </pre>
 
           <div className="kv-key" style={{ marginBottom: 4 }}>
-            2. OpenTelemetry GenAI Semantic Conventions (OTLP/HTTP JSON)
+            2. OpenTelemetry GenAI (OTLP/gRPC :4317 &amp; OTLP/HTTP JSON)
           </div>
           <pre className="code-block">
-{`export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${origin}/otlp/v1/traces"
+{`# OTLP/gRPC (binary protobuf TraceService, default port 4317)
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://${info?.otlp_grpc_addr ?? "127.0.0.1:4317"}"
+export OTEL_EXPORTER_OTLP_PROTOCOL="grpc"
+# When RBAC is enabled:
+# export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer $TRACESHARK_COLLECTOR_TOKEN"
+
+# Or OTLP/HTTP JSON
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${origin}/otlp/v1/traces"
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/json"`}
           </pre>
         </section>

@@ -91,3 +91,33 @@ traceshark --data-dir ./k8s-mirror remote pull --source collector \
 2. **Key Pinning (Anti-Key-Substitution)**: On first sync, the local mirror pins the remote collector's Ed25519 verifying key. If a remote endpoint later attempts to present records signed by a different key against an already-populated local mirror, TraceShark refuses the sync.
 3. **Verify-Before-Write**: Every record pulled from a remote collector is checked against `expected_seq`, `prev_hash`, canonical `payload_hash`, `record_hash`, and its Ed25519 signature *before* a single byte is appended to disk.
 4. **HTTPS by Default & Path-Traversal Protection**: Plain HTTP is rejected for non-loopback remote endpoints unless `--allow-insecure-remote-http` is explicitly opted in (for internal dev/MinIO). Remote segment filenames are strictly validated against `^segment-\d{6}\.tslog$`.
+
+---
+
+## Retention & Cold-Tier Archival Compaction
+
+To keep local disk usage bounded on high-volume production collectors without breaking cryptographic tamper-evidence:
+
+1. **Hot SQLite Index Compaction**: Prunes expired rows older than `--retention-hot-days` (or beyond `--retention-max-hot-records`) from the derived SQLite index (`index.db`) and runs `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` to reclaim disk space.
+2. **Cold-Tier S3 Archival + Signed Continuity Anchor (`anchor.json`)**:
+   - Archives completed immutable `.tslog` segments to remote S3/WORM storage first.
+   - Atomically writes an **Ed25519-signed `ledger/anchor.json`** recording `(retired_up_to_seq, retired_head_hash, retired_segments, cold_backend, signature)` *before* deleting retired cold segments (never retires the active tail segment).
+   - Safety guard refuses pruning local `.tslog` segments if S3 archival did not succeed.
+   - `traceshark verify` validates the Ed25519 signature on `anchor.json` and then verifies every remaining hot segment sequentially from `retired_up_to_seq + 1`.
+
+```bash
+# Run on-demand via CLI
+traceshark --data-dir /data retention status
+traceshark --data-dir /data retention run \
+  --retention-hot-days 30 \
+  --retention-max-hot-records 100000 \
+  --retention-archive-to-s3 \
+  --retention-prune-archived-segments
+
+# Or schedule automatically inside `traceshark serve` (every hour):
+traceshark serve \
+  --retention-hot-days 30 \
+  --retention-compact-interval-secs 3600 \
+  --retention-archive-to-s3 \
+  --retention-prune-archived-segments
+```

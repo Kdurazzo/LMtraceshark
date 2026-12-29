@@ -1,4 +1,4 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 import type { LedgerVerificationReport, ServerInfo } from "../types";
@@ -133,24 +133,35 @@ export function Toolbar({
           {wsConnected ? "Live" : "Offline"}
         </span>
 
-        {!info?.read_only && (
-          <button
-            id="btn-seed-demo"
-            className="btn"
-            onClick={onSeedDemo}
-            disabled={seeding}
-            title="Append multi-LLM agentic reasoning scenarios"
+        {info?.principal && (
+          <span
+            className="status-chip"
+            title={`Signed in as ${info.principal.email ?? info.principal.subject} (${info.principal.auth_method})`}
           >
-            {seeding ? "Seeding..." : "+ Demo Flows"}
-          </button>
+            {info.principal.role.toUpperCase()}
+            {info.principal.email ? ` · ${info.principal.email}` : ""}
+          </span>
         )}
+
+        {!info?.read_only &&
+          (!info?.principal || info.principal.role === "admin") && (
+            <button
+              id="btn-seed-demo"
+              className="btn"
+              onClick={onSeedDemo}
+              disabled={seeding}
+              title="Append multi-LLM agentic reasoning scenarios"
+            >
+              {seeding ? "Seeding..." : "+ Demo Flows"}
+            </button>
+          )}
 
         {info?.auth_enabled && hasAuthToken && (
           <button
             id="btn-sign-out"
             className="btn"
             onClick={onSignOut}
-            title="Clear session Bearer token"
+            title="Clear session Bearer / OIDC JWT token"
           >
             Lock
           </button>

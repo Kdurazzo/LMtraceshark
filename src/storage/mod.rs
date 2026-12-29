@@ -1,15 +1,16 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod index;
 pub mod ledger;
 pub mod remote;
+pub mod retention;
 
 use crate::model::{LedgerVerificationReport, SealedRecord, TraceFrame};
 use crate::security::crypto::LedgerSigner;
 use crate::security::redact::redact_frame_with_options;
 use index::TraceIndex;
-use ledger::ImmutableLedger;
+use ledger::{ColdTierAnchor, ImmutableLedger};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -154,6 +155,32 @@ impl TraceStore {
     /// Rebuild the derived SQLite search index strictly from the immutable ledger files.
     pub fn reindex(&self) -> Result<u64, StorageError> {
         Ok(self.index.rebuild_from_ledger(&self.ledger)?)
+    }
+
+    pub fn sqlite_file_bytes(&self) -> u64 {
+        self.index.file_bytes()
+    }
+
+    pub fn compact_hot_index(
+        &self,
+        cutoff_ms: Option<i64>,
+        max_rows: Option<u64>,
+    ) -> Result<u64, StorageError> {
+        Ok(self.index.compact_hot_cache(cutoff_ms, max_rows)?)
+    }
+
+    pub fn load_cold_anchor(&self) -> Result<Option<ColdTierAnchor>, StorageError> {
+        Ok(self.ledger.load_cold_anchor()?)
+    }
+
+    pub fn retire_cold_segments(
+        &self,
+        cutoff_ms: Option<i64>,
+        cold_backend: &str,
+    ) -> Result<(Vec<String>, Option<ColdTierAnchor>), StorageError> {
+        Ok(self
+            .ledger
+            .retire_cold_segments(cutoff_ms, cold_backend)?)
     }
 
     pub fn head_seq(&self) -> u64 {

@@ -69,12 +69,28 @@ Every scrubbing event increments `frame.redaction_count`, which you can filter w
 
 | Layer | Control Implemented |
 | --- | --- |
-| **Memory Safety** | 100% safe Rust core (`serde_json`, linear-time ReDoS-proof `regex`, pure-Rust `rustls`) |
+| **Memory Safety** | 100% safe Rust core (`serde_json`, linear-time ReDoS-proof `regex`, pure-Rust `rustls`, `tonic`/`prost`) |
+| **Multi-User OIDC & RBAC** | Asymmetric-only JWT allowlist (`RS*`, `ES*`, `EdDSA` — blocks `none` & `HS*` confusion); OIDC Discovery + JWKS caching with 15s `kid`-miss cooldown (prevents IdP DoS); fail-closed 4-role RBAC (`Admin`, `Collector`, `Analyst`, `Auditor`) enforced across HTTP, WebSocket, Proxy, and OTLP/gRPC |
+| **Cold-Tier Continuity Anchors** | Retiring archived cold `.tslog` segments writes an atomic Ed25519-signed `ledger/anchor.json` verified on every audit; deleting or forging `anchor.json` immediately fails `traceshark verify`; safety guard blocks pruning unarchived segments |
 | **Remote Mirror Key Separation** | `--read-only` local analyzer never creates or stores a private signing key on disk; pins remote Ed25519 `ledger.key.pub` and rejects key substitution |
-| **Remote Transport & Path Safety** | Enforces HTTPS on non-loopback S3/collector endpoints (unless explicitly opted out) and validates remote segment names strictly against `^segment-\d{6}\.tslog$` |
+| **Remote Transport & Path Safety** | Enforces HTTPS on non-loopback S3/collector/OIDC endpoints (unless explicitly opted out) and validates remote segment names strictly against `^segment-\d{6}\.tslog$` |
 | **SSRF Prevention** | Reverse proxy validates target hostnames against `TRACESHARK_ALLOWED_PROXY_HOSTS` and strips `X-TraceShark-Token` before forwarding upstream |
-| **Authentication** | Constant-time Bearer / `X-TraceShark-Token` verification (`subtle::ConstantTimeEq`); `?token=` query auth strictly limited to `/api/v1/ws` (rejected on REST routes); Web UI stores session token in `sessionStorage` only |
+| **Authentication & Session Safety** | Constant-time token verification (`subtle::ConstantTimeEq`); `?token=` query auth strictly limited to `/api/v1/ws` (rejected on REST routes); Web UI stores session credential in `sessionStorage` only |
 | **Export Hardening** | CSV exports neutralize leading spreadsheet formula characters (`=`, `+`, `-`, `@`) to prevent CSV formula injection |
-| **DoS Limits** | Bounded HTTP request & SSE stream buffer limit (`TRACESHARK_MAX_BODY_BYTES`, default 16 MiB) + upstream 120s timeout |
+| **DoS Limits** | Bounded HTTP & OTLP/gRPC message size (`TRACESHARK_MAX_BODY_BYTES`, default 16 MiB), 5,000-span cap per OTLP/gRPC request, and 120s upstream timeout |
 | **HTTP Security Headers** | Strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy` |
 | **Container & K8s** | Non-root UID `10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`, `NetworkPolicy`, Pod Security Standards `restricted` |
+
+---
+
+## 4. RBAC Permission Matrix
+
+| Capability / Endpoint | `Admin` | `Collector` | `Analyst` | `Auditor` |
+| --- | :---: | :---: | :---: | :---: |
+| `/healthz`, `/readyz` | Public | Public | Public | Public |
+| `/api/v1/auth/me`, `/api/v1/info`, `/api/v1/fields`, `/api/v1/remote/status`, `/api/v1/retention/status` | ✅ | ✅ | ✅ | ✅ |
+| `/api/v1/traces*`, `/api/v1/flows*`, `/api/v1/stats`, `/api/v1/filter/*`, `/api/v1/ws`, `/api/v1/export` | ✅ | ❌ | ✅ | ❌ |
+| `/api/v1/ledger/verify`, `/api/v1/ledger/pubkey`, `/api/v1/ledger/export` | ✅ | ❌ | ✅ | ✅ |
+| `/api/v1/ingest`, `/otlp/v1/traces`, OTLP/gRPC (`:4317`), `/proxy/*`, `/api/v1/remote/push` | ✅ | ✅ | ❌ | ❌ |
+| `/api/v1/remote/pull` | ✅ | ❌ | ✅ | ❌ |
+| `/api/v1/retention/compact`, `/api/v1/demo/seed` | ✅ | ❌ | ❌ | ❌ |

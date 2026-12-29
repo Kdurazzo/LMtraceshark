@@ -81,10 +81,12 @@ Switch to the **Statistics & I/O** tab (automatically respects your active Displ
 
 ---
 
-## 6. Auditing, Remote Sync & Importing Traces
+## 6. Auditing, Retention Compaction, Remote Sync & Importing Traces
 
 Switch to the **Capture, Sync & Audit** tab:
-- **Cryptographic Audit**: Click **Run Full Cryptographic Audit** (or click the green **Ledger Sealed** badge in the top toolbar) to recompute every SHA-256 hash chain link and Ed25519 signature across all `.tslog` segments on disk.
+- **OIDC / RBAC Identity**: When OIDC or role-scoped tokens are enabled, the top toolbar displays your active RBAC role badge (`ADMIN`, `ANALYST`, `COLLECTOR`, or `AUDITOR`) and OIDC email, automatically gating admin-only actions (`+ Demo Flows`, `Run Retention Compaction`).
+- **Cryptographic Audit**: Click **Run Full Cryptographic Audit** (or click the green **Ledger Sealed** badge in the top toolbar) to recompute every SHA-256 hash chain link, Ed25519 signature, and Cold-Tier Continuity Anchor (`anchor.json`) across all segments.
+- **Retention & Cold-Tier Archival Compaction**: Inspect hot SQLite index size, local `.tslog` segment footprint, and any signed Cold-Tier Anchor, or trigger compaction on demand (`Admin` role).
 - **Remote Storage & Local Analysis Sync**: Click **Push to Remote S3**, **Pull from Remote S3**, or **Pull from Remote Collector** to replicate immutable `.tslog` segments to/from remote storage while verifying signatures locally. See [REMOTE_STORAGE_AND_LOCAL_ANALYSIS.md](REMOTE_STORAGE_AND_LOCAL_ANALYSIS.md).
 - **Trace Importer Studio**: Paste raw Anthropic, OpenAI, Gemini, DeepSeek, Ollama, or OTLP JSON/NDJSON payloads—or click one of the sample buttons to test live dissection and sealing immediately.
-- **Live Capture Quick-Connect**: Copy the **Streaming Reverse Proxy Tap** or **OpenTelemetry OTLP** environment variables (automatically populated with your current host and port) to start capturing live traffic.
+- **Live Capture Quick-Connect**: Copy the **Streaming Reverse Proxy Tap**, **Native OTLP/gRPC (`:4317`)**, or **OpenTelemetry OTLP/HTTP** environment variables to start capturing live traffic.

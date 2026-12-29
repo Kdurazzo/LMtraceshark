@@ -1,4 +1,4 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::api::AppState;
@@ -6,9 +6,10 @@ use crate::capture::demo;
 use crate::dissector::{self, CaptureContext};
 use crate::filter::{fields, CompiledFilter, FilterValidation};
 use crate::model::{FrameStatus, IngestionSource, SealedRecord, TraceSummary};
-use crate::storage::remote;
+use crate::security::auth::Principal;
+use crate::storage::{remote, retention};
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -38,7 +39,14 @@ pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-pub async fn get_info(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn get_auth_me(Extension(principal): Extension<Principal>) -> impl IntoResponse {
+    Json(principal)
+}
+
+pub async fn get_info(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> impl IntoResponse {
     let total = state.store.count().unwrap_or(0);
     let upstreams: Vec<String> = state.config.proxy_upstreams.keys().cloned().collect();
     Json(serde_json::json!({
@@ -46,6 +54,7 @@ pub async fn get_info(State(state): State<AppState>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "license": "Apache-2.0",
         "bind_addr": state.config.bind_addr.to_string(),
+        "otlp_grpc_addr": state.config.otlp_grpc_addr.map(|a| a.to_string()),
         "total_traces": total,
         "head_seq": state.store.head_seq(),
         "head_hash": state.store.head_hash(),
@@ -54,7 +63,10 @@ pub async fn get_info(State(state): State<AppState>) -> impl IntoResponse {
         "redact_secrets": state.config.redact_secrets,
         "redact_pii": state.config.redact_pii,
         "read_only": state.store.is_read_only(),
-        "auth_enabled": state.config.api_token.is_some(),
+        "auth_enabled": state.auth.is_enabled(),
+        "oidc_enabled": state.auth.oidc_enabled(),
+        "oidc_issuer": state.auth.oidc_issuer(),
+        "principal": principal,
         "proxy_providers": upstreams,
         "remote_s3_configured": state.config.remote.s3_configured(),
         "remote_collector_configured": state.config.remote.collector_configured(),
@@ -761,6 +773,54 @@ pub async fn trigger_remote_pull(
                 *guard = Some(res.clone());
             }
             (StatusCode::OK, Json(res)).into_response()
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_retention_status(State(state): State<AppState>) -> impl IntoResponse {
+    match retention::get_retention_status(
+        &state.store,
+        &state.config.retention,
+        &state.config.remote,
+    ) {
+        Ok(status) => {
+            let last = state.last_compaction.lock().ok().and_then(|g| g.clone());
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": status,
+                    "last_compaction": last
+                })),
+            )
+                .into_response()
+        }
+        Err(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn trigger_retention_compact(State(state): State<AppState>) -> impl IntoResponse {
+    match retention::run_compaction(
+        &state.http_client,
+        &state.store,
+        &state.config.retention,
+        &state.config.remote,
+    )
+    .await
+    {
+        Ok(report) => {
+            if let Ok(mut guard) = state.last_compaction.lock() {
+                *guard = Some(report.clone());
+            }
+            (StatusCode::OK, Json(report)).into_response()
         }
         Err(msg) => (
             StatusCode::BAD_REQUEST,

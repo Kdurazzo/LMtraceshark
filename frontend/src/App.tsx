@@ -1,4 +1,4 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useEffect, useState } from "react";
@@ -245,12 +245,12 @@ export default function App() {
           style={{ width: "100%", maxWidth: 420 }}
         >
           <h1 className="brand-title" style={{ marginBottom: 8 }}>
-            TraceShark Authentication
+            TraceShark Sign-In (OIDC / RBAC)
           </h1>
           <p style={{ margin: "0 0 14px 0", color: "var(--ink-secondary)" }}>
-            This TraceShark instance requires a Bearer API token (
-            <span className="mono">TRACESHARK_API_TOKEN</span>). Your token is kept only in
-            browser <span className="mono">sessionStorage</span> for the current tab.
+            Enter your <strong>OIDC JWT</strong> (RS256/ES256/EdDSA from your identity provider)
+            or a role-scoped Bearer token (Admin, Analyst, Collector, or Auditor). Credentials are
+            held only in browser <span className="mono">sessionStorage</span> for this tab.
           </p>
           <input
             id="auth-token-input"
@@ -262,7 +262,7 @@ export default function App() {
               background: "var(--bg-inset)",
               marginBottom: 10,
             }}
-            placeholder="Enter TraceShark API token..."
+            placeholder="Paste OIDC JWT or role-scoped Bearer token..."
             value={tokenInput}
             onChange={(e) => setTokenInput(e.target.value)}
             autoFocus

@@ -1,4 +1,4 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 export type FrameKind =
@@ -273,11 +273,57 @@ export interface RemoteStatus {
   last_sync?: RemoteSyncResult | null;
 }
 
+export interface Principal {
+  subject: string;
+  email?: string | null;
+  display_name?: string | null;
+  role: "admin" | "analyst" | "collector" | "auditor";
+  auth_method: string;
+  permissions: string[];
+}
+
+export interface ColdTierAnchor {
+  version: number;
+  retired_up_to_seq: number;
+  retired_head_hash: string;
+  retired_segments: string[];
+  cold_backend: string;
+  anchored_at: string;
+  signer_key_id: string;
+  signature: string;
+}
+
+export interface RetentionStatus {
+  hot_days: number;
+  max_hot_records: number;
+  compact_interval_secs: number;
+  archive_to_s3: boolean;
+  prune_archived_segments: boolean;
+  s3_ready_for_cold_tier: boolean;
+  hot_indexed_records: number;
+  local_segment_count: number;
+  local_ledger_bytes: number;
+  sqlite_index_bytes: number;
+  cold_anchor?: ColdTierAnchor | null;
+}
+
+export interface CompactionReport {
+  executed_at: string;
+  hot_rows_pruned: number;
+  sqlite_bytes_before: number;
+  sqlite_bytes_after: number;
+  archived_to_s3: boolean;
+  cold_segments_retired: string[];
+  cold_anchor?: ColdTierAnchor | null;
+  notes: string[];
+}
+
 export interface ServerInfo {
   name: string;
   version: string;
   license: string;
   bind_addr?: string;
+  otlp_grpc_addr?: string | null;
   total_traces: number;
   head_seq: number;
   head_hash: string;
@@ -287,6 +333,9 @@ export interface ServerInfo {
   redact_pii: boolean;
   read_only: boolean;
   auth_enabled: boolean;
+  oidc_enabled: boolean;
+  oidc_issuer?: string | null;
+  principal?: Principal | null;
   proxy_providers: string[];
   remote_s3_configured: boolean;
   remote_collector_configured: boolean;

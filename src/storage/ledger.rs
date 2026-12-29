@@ -1,9 +1,13 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::model::{LedgerVerificationReport, SealedRecord, TraceFrame, VerificationFailure};
-use crate::security::crypto::{verify_record, CryptoError, LedgerSigner, GENESIS_HASH};
-use chrono::Utc;
+use crate::security::crypto::{
+    verify_detached_sig, verify_record, CryptoError, LedgerSigner, GENESIS_HASH,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +17,35 @@ use thiserror::Error;
 
 /// Maximum size of an individual immutable ledger segment before rolling to the next segment (64 MiB).
 const MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Ed25519-signed Cold-Tier Continuity Anchor written when completed `.tslog` segments are
+/// retired to cold S3/WORM storage, preserving unbroken chain verification across hot segments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColdTierAnchor {
+    pub version: u32,
+    pub retired_up_to_seq: u64,
+    pub retired_head_hash: String,
+    pub retired_segments: Vec<String>,
+    pub cold_backend: String,
+    pub anchored_at: DateTime<Utc>,
+    pub signer_key_id: String,
+    pub signature: String,
+}
+
+impl ColdTierAnchor {
+    pub fn canonical_digest(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"TRACESHARK_COLD_ANCHOR_V1|");
+        h.update(self.retired_up_to_seq.to_be_bytes());
+        h.update(b"|");
+        h.update(self.retired_head_hash.as_bytes());
+        h.update(b"|");
+        h.update(self.cold_backend.as_bytes());
+        h.update(b"|");
+        h.update(self.retired_segments.join(",").as_bytes());
+        hex::encode(h.finalize())
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum LedgerError {
@@ -52,7 +85,15 @@ impl ImmutableLedger {
         fs::create_dir_all(dir)?;
         fs::create_dir_all(key_dir)?;
 
-        let (seq, hash, current_segment_num, current_segment_bytes) = scan_head(dir)?;
+        let (mut seq, mut hash, current_segment_num, current_segment_bytes) = scan_head(dir)?;
+
+        // If all earlier segments were retired to cold storage, seed head from anchor.json
+        if seq == 0 {
+            if let Some(anchor) = read_anchor_file(dir)? {
+                seq = anchor.retired_up_to_seq;
+                hash = anchor.retired_head_hash;
+            }
+        }
 
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -99,6 +140,11 @@ impl ImmutableLedger {
             .unwrap_or_default()
     }
 
+    pub fn load_cold_anchor(&self) -> Result<Option<ColdTierAnchor>, LedgerError> {
+        let _guard = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        read_anchor_file(&self.dir)
+    }
+
     /// List all immutable segment files `(filename, path)` in ascending order.
     pub fn segment_files(&self) -> Result<Vec<(String, PathBuf)>, LedgerError> {
         let _guard = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
@@ -110,9 +156,6 @@ impl ImmutableLedger {
     }
 
     /// Pin a remote Ed25519 verifying key when initializing a local mirror of a remote ledger.
-    ///
-    /// Security rule: if the local ledger already contains records signed by a different key,
-    /// switching keys is refused to prevent key-substitution attacks!
     pub fn pin_remote_public_key(&self, public_key_hex: &str) -> Result<(), LedgerError> {
         let mut st = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let remote_verifier = LedgerSigner::from_public_hex(public_key_hex)?;
@@ -157,8 +200,7 @@ impl ImmutableLedger {
         Ok(record)
     }
 
-    /// Install a verified remote `.tslog` segment downloaded from remote S3 object storage
-    /// (enforcing strict segment filename validation and rescanning the ledger head).
+    /// Install a verified remote `.tslog` segment downloaded from remote S3 object storage.
     pub fn install_remote_segment(&self, filename: &str, bytes: &[u8]) -> Result<(), LedgerError> {
         if !is_valid_segment_name(filename) {
             return Err(LedgerError::InvalidSegmentName(filename.to_string()));
@@ -182,8 +224,115 @@ impl ImmutableLedger {
         Ok(())
     }
 
+    /// Retire completed non-active `.tslog` segments older than `cutoff_ms` (never retiring the
+    /// active latest segment) and atomically write an Ed25519-signed Cold-Tier Continuity Anchor.
+    pub fn retire_cold_segments(
+        &self,
+        cutoff_ms: Option<i64>,
+        cold_backend: &str,
+    ) -> Result<(Vec<String>, Option<ColdTierAnchor>), LedgerError> {
+        let st = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        if st.signer.is_read_only() {
+            return Err(LedgerError::Crypto(CryptoError::ReadOnlyMode));
+        }
+
+        let segs = list_segments(&self.dir)?;
+        if segs.len() <= 1 {
+            // Never retire the single active hot segment
+            return Ok((vec![], read_anchor_file(&self.dir)?));
+        }
+
+        // Only inspect completed segments strictly before the active tail segment
+        let candidates = &segs[..segs.len() - 1];
+        let mut existing = read_anchor_file(&self.dir)?;
+        let mut retired_names: Vec<String> = existing
+            .as_ref()
+            .map(|a| a.retired_segments.clone())
+            .unwrap_or_default();
+        let mut new_retired = Vec::new();
+        let mut last_seq = existing.as_ref().map(|a| a.retired_up_to_seq).unwrap_or(0);
+        let mut last_hash = existing
+            .as_ref()
+            .map(|a| a.retired_head_hash.clone())
+            .unwrap_or_else(|| GENESIS_HASH.to_string());
+
+        let mut to_remove = Vec::new();
+
+        for (num, path) in candidates {
+            let file = File::open(path)?;
+            let reader = BufReader::new(file);
+            let mut seg_last: Option<SealedRecord> = None;
+            for line in reader.lines() {
+                let l = line?;
+                if l.trim().is_empty() {
+                    continue;
+                }
+                let rec: SealedRecord = serde_json::from_str(&l)?;
+                seg_last = Some(rec);
+            }
+            let Some(tail_rec) = seg_last else {
+                continue;
+            };
+            let eligible = match cutoff_ms {
+                Some(cut) => tail_rec.frame.timestamp.timestamp_millis() < cut,
+                None => true,
+            };
+            if eligible {
+                let seg_name = format!("segment-{:06}.tslog", num);
+                last_seq = tail_rec.seq;
+                last_hash = tail_rec.record_hash;
+                retired_names.push(seg_name.clone());
+                new_retired.push(seg_name);
+                to_remove.push(path.clone());
+            } else {
+                // Segments are strictly ordered; stop at first hot segment
+                break;
+            }
+        }
+
+        if to_remove.is_empty() {
+            return Ok((vec![], existing));
+        }
+
+        // Write Ed25519-signed anchor BEFORE deleting retired cold segments (crash-safe!)
+        let mut anchor = ColdTierAnchor {
+            version: 1,
+            retired_up_to_seq: last_seq,
+            retired_head_hash: last_hash,
+            retired_segments: retired_names,
+            cold_backend: cold_backend.to_string(),
+            anchored_at: Utc::now(),
+            signer_key_id: st.signer.key_id().to_string(),
+            signature: String::new(),
+        };
+        let digest = anchor.canonical_digest();
+        anchor.signature = st.signer.sign_bytes(digest.as_bytes())?;
+
+        let anchor_path = self.dir.join("anchor.json");
+        let tmp_anchor = self.dir.join(".anchor.json.tmp");
+        let encoded = serde_json::to_vec_pretty(&anchor)?;
+        {
+            let mut f = File::create(&tmp_anchor)?;
+            f.write_all(&encoded)?;
+            f.flush()?;
+            f.sync_data()?;
+        }
+        fs::rename(&tmp_anchor, &anchor_path)?;
+
+        for path in to_remove {
+            fs::remove_file(path)?;
+        }
+
+        existing = Some(anchor);
+        Ok((new_retired, existing))
+    }
+
     /// Stream records starting from `min_seq` inclusive in strict ledger order (with optional limit).
-    pub fn read_range(&self, min_seq: u64, limit: Option<usize>) -> Result<Vec<SealedRecord>, LedgerError> {
+    pub fn read_range(
+        &self,
+        min_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<SealedRecord>, LedgerError> {
         let _guard = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let mut out = Vec::new();
         for (_, path) in list_segments(&self.dir)? {
@@ -212,7 +361,8 @@ impl ImmutableLedger {
         self.read_range(min_seq, None)
     }
 
-    /// Cryptographically verify every record across all immutable segments from genesis to head.
+    /// Cryptographically verify every record across all hot immutable segments (and verify any
+    /// Ed25519-signed Cold-Tier Continuity Anchor if earlier segments were retired to cold storage).
     pub fn verify_all(&self) -> Result<LedgerVerificationReport, LedgerError> {
         let started = Instant::now();
         let st = self.state.lock().map_err(|_| LedgerError::LockPoisoned)?;
@@ -225,6 +375,23 @@ impl ImmutableLedger {
         let mut head_seq = 0u64;
         let mut head_hash = GENESIS_HASH.to_string();
         let mut failures = Vec::new();
+
+        // Verify signed Cold-Tier Continuity Anchor if present
+        if let Some(anchor) = read_anchor_file(&self.dir)? {
+            let digest = anchor.canonical_digest();
+            if let Err(err) = verify_detached_sig(digest.as_bytes(), &anchor.signature, &vk) {
+                failures.push(VerificationFailure {
+                    seq: anchor.retired_up_to_seq,
+                    segment: "anchor.json".to_string(),
+                    line: 1,
+                    reason: format!("forged or tampered Cold-Tier Anchor signature: {}", err),
+                });
+            }
+            expected_seq = anchor.retired_up_to_seq + 1;
+            expected_prev = anchor.retired_head_hash.clone();
+            head_seq = anchor.retired_up_to_seq;
+            head_hash = anchor.retired_head_hash;
+        }
 
         for (_, path) in list_segments(&self.dir)? {
             let seg_name = path
@@ -287,6 +454,16 @@ impl ImmutableLedger {
             failures,
         })
     }
+}
+
+fn read_anchor_file(dir: &Path) -> Result<Option<ColdTierAnchor>, LedgerError> {
+    let path = dir.join("anchor.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path)?;
+    let anchor: ColdTierAnchor = serde_json::from_slice(&bytes)?;
+    Ok(Some(anchor))
 }
 
 fn write_record_locked(
@@ -505,5 +682,52 @@ mod tests {
         assert!(!is_valid_segment_name("../segment-000001.tslog"));
         assert!(!is_valid_segment_name("segment-1.tslog"));
         assert!(!is_valid_segment_name("evil.sh"));
+    }
+
+    #[test]
+    fn cold_tier_anchor_preserves_verification_and_detects_forgery() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys_dir = dir.path().join("keys");
+        let ledger_dir = dir.path().join("ledger");
+        let signer = LedgerSigner::load_or_generate(&keys_dir.join("ledger.key")).unwrap();
+        let ledger = ImmutableLedger::open(&ledger_dir, &keys_dir, signer.clone()).unwrap();
+
+        // Append seq 1 into segment-000001.tslog
+        let r1 = ledger.append(mk_frame("cold-1")).unwrap();
+        // Force a second hot segment by sealing seq 2 directly into segment-000002.tslog
+        let r2 = signer.seal(2, &r1.record_hash, mk_frame("hot-2")).unwrap();
+        let r2_line = format!("{}\n", serde_json::to_string(&r2).unwrap());
+        ledger
+            .install_remote_segment("segment-000002.tslog", r2_line.as_bytes())
+            .unwrap();
+
+        // Retire completed cold segment-000001.tslog while keeping active segment-000002.tslog
+        let (retired, anchor) = ledger
+            .retire_cold_segments(None, "s3://worm-bucket/cold/")
+            .unwrap();
+        assert_eq!(retired, vec!["segment-000001.tslog"]);
+        let anchor = anchor.unwrap();
+        assert_eq!(anchor.retired_up_to_seq, 1);
+        assert_eq!(anchor.retired_head_hash, r1.record_hash);
+        assert!(!ledger_dir.join("segment-000001.tslog").exists());
+        assert!(ledger_dir.join("segment-000002.tslog").exists());
+        assert!(ledger_dir.join("anchor.json").exists());
+
+        // Verification succeeds cleanly across the signed anchor -> hot segment-000002.tslog
+        let ok_report = ledger.verify_all().unwrap();
+        assert!(ok_report.valid);
+        assert_eq!(ok_report.verified_records, 1);
+        assert_eq!(ok_report.head_seq, 2);
+
+        // Tampering with anchor.json must be caught immediately by Ed25519 signature check!
+        let anchor_path = ledger_dir.join("anchor.json");
+        let raw = fs::read_to_string(&anchor_path).unwrap();
+        fs::write(&anchor_path, raw.replace("worm-bucket", "evil-bucket")).unwrap();
+
+        let bad_report = ledger.verify_all().unwrap();
+        assert!(!bad_report.valid);
+        assert!(bad_report.failures[0]
+            .reason
+            .contains("forged or tampered Cold-Tier Anchor"));
     }
 }

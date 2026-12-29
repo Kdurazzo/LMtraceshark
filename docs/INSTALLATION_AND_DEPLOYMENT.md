@@ -36,10 +36,24 @@ Open **http://127.0.0.1:9740** (or your chosen port) in your browser.
 | Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
 | `TRACESHARK_HOST` | `--host` | `127.0.0.1` | Listen IP (`0.0.0.0` in containers) |
-| `TRACESHARK_PORT` | `-p`, `--port` | `9740` | Listen TCP port (avoids `8080` collisions) |
+| `TRACESHARK_PORT` | `-p`, `--port` | `9740` | Listen HTTP/UI TCP port (avoids `8080` collisions) |
+| `TRACESHARK_OTLP_GRPC_PORT` | `--otlp-grpc-port` | `4317` | OTLP/gRPC `TraceService` TCP port (`0` to disable) |
 | `TRACESHARK_BIND` | `--bind` | *(unset)* | Explicit `host:port` override (takes precedence over `--host`/`--port`) |
 | `TRACESHARK_DATA_DIR` | `--data-dir` | `./data` | Directory holding `ledger/`, `keys/`, and `index.db` |
-| `TRACESHARK_API_TOKEN` | `--api-token` | *(unset)* | Enforces constant-time Bearer / `X-TraceShark-Token` auth |
+| `TRACESHARK_API_TOKEN` | `--api-token` | *(unset)* | Static Admin RBAC Bearer token |
+| `TRACESHARK_COLLECTOR_TOKEN` | `--collector-token` | *(unset)* | Static Collector service token (ingest/OTLP/proxy/S3 push only) |
+| `TRACESHARK_ANALYST_TOKEN` | `--analyst-token` | *(unset)* | Static Analyst token (read/filter/stats/export/pull) |
+| `TRACESHARK_AUDITOR_TOKEN` | `--auditor-token` | *(unset)* | Static Auditor token (verify/pubkey/ledger export/retention status) |
+| `TRACESHARK_OIDC_ISSUER` | `--oidc-issuer` | *(unset)* | OIDC Issuer URL for multi-user JWT authentication |
+| `TRACESHARK_OIDC_AUDIENCE` | `--oidc-audience` | *(unset)* | Expected JWT `aud` claim |
+| `TRACESHARK_OIDC_JWKS_URI` | `--oidc-jwks-uri` | *(auto-discovered)* | Explicit JWKS endpoint override |
+| `TRACESHARK_OIDC_ROLE_CLAIM` | `--oidc-role-claim` | `roles` | Dotted JWT claim path carrying groups/roles (e.g. `realm_access.roles`) |
+| `TRACESHARK_OIDC_*_GROUPS` | `--oidc-*-groups` | `traceshark-*` | Comma-separated group mappings for `ADMIN`, `ANALYST`, `COLLECTOR`, `AUDITOR` |
+| `TRACESHARK_RETENTION_HOT_DAYS` | `--retention-hot-days` | `30` | Days to retain rows in hot SQLite index (`0` = unlimited) |
+| `TRACESHARK_RETENTION_MAX_HOT_RECORDS` | `--retention-max-hot-records` | `0` | Max hot SQLite rows (`0` = unlimited) |
+| `TRACESHARK_RETENTION_COMPACT_INTERVAL_SECS` | `--retention-compact-interval-secs` | `0` | Background compaction schedule in seconds (`0` = manual) |
+| `TRACESHARK_RETENTION_ARCHIVE_TO_S3` | `--retention-archive-to-s3` | `true` | Archive cold segments to S3 during compaction |
+| `TRACESHARK_RETENTION_PRUNE_ARCHIVED_SEGMENTS` | `--retention-prune-archived-segments` | `false` | Retire archived local `.tslog` segments with signed Cold-Tier Anchor |
 | `TRACESHARK_SIGNING_KEY_HEX` | — | *(auto-generated)* | Optional 32-byte hex Ed25519 signing seed |
 | `TRACESHARK_REDACT_PII` | `--redact-pii` | `false` | Scrub emails, US SSNs, and Luhn-validated payment cards before sealing |
 | `TRACESHARK_READ_ONLY` | `--read-only` | `false` | Read-only local analyzer/mirror mode (no private key created on disk) |

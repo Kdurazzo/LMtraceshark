@@ -1,11 +1,12 @@
 image:
   repository: traceshark
-  tag: "0.1.0"
+  tag: "0.2.0"
   pullPolicy: IfNotPresent
 
 service:
   type: ClusterIP
   port: 9740
+  otlpGrpcPort: 4317
 
 persistence:
   size: 20Gi
@@ -13,12 +14,31 @@ persistence:
 
 config:
   port: 9740
+  otlpGrpcPort: 4317
   maxBodyBytes: 16777216
   redactPii: false
   readOnly: false
   allowedProxyHosts: "api.openai.com,api.anthropic.com,generativelanguage.googleapis.com,api.deepseek.com"
   seedDemo: false
   logLevel: "traceshark=info"
+
+oidc:
+  issuer: ""
+  audience: ""
+  jwksUri: ""
+  roleClaim: "roles"
+  adminGroups: "traceshark-admin"
+  analystGroups: "traceshark-analyst"
+  collectorGroups: "traceshark-collector"
+  auditorGroups: "traceshark-auditor"
+  defaultRole: ""
+
+retention:
+  hotDays: 30
+  maxHotRecords: 0
+  compactIntervalSecs: 3600
+  archiveToS3: true
+  pruneArchivedSegments: false
 
 remote:
   s3Endpoint: ""
@@ -29,7 +49,7 @@ remote:
   collectorUrl: ""
   pullIntervalSecs: 0
 
-# Name of an existing Kubernetes Secret holding TRACESHARK_API_TOKEN,
+# Name of an existing Kubernetes Secret holding TRACESHARK_API_TOKEN / role-scoped tokens,
 # optional TRACESHARK_SIGNING_KEY_HEX, and optional TRACESHARK_S3_ACCESS_KEY_ID / SECRET
 existingSecret: ""
 

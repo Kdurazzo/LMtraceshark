@@ -6,10 +6,25 @@ metadata:
 data:
   TRACESHARK_HOST: "0.0.0.0"
   TRACESHARK_PORT: "9740"
+  TRACESHARK_OTLP_GRPC_PORT: "4317"
   TRACESHARK_DATA_DIR: "/data"
   TRACESHARK_MAX_BODY_BYTES: "16777216"
   TRACESHARK_REDACT_PII: "false"
   TRACESHARK_ALLOWED_PROXY_HOSTS: "api.openai.com,api.anthropic.com,generativelanguage.googleapis.com,api.deepseek.com"
+  # Multi-user OIDC / RBAC (uncomment to enable OIDC JWT verification):
+  # TRACESHARK_OIDC_ISSUER: "https://idp.example.com"
+  # TRACESHARK_OIDC_AUDIENCE: "traceshark"
+  # TRACESHARK_OIDC_ROLE_CLAIM: "roles"
+  # TRACESHARK_OIDC_ADMIN_GROUPS: "traceshark-admin"
+  # TRACESHARK_OIDC_ANALYST_GROUPS: "traceshark-analyst"
+  # TRACESHARK_OIDC_COLLECTOR_GROUPS: "traceshark-collector"
+  # TRACESHARK_OIDC_AUDITOR_GROUPS: "traceshark-auditor"
+  # Retention & Cold-Tier Archival Compaction:
+  TRACESHARK_RETENTION_HOT_DAYS: "30"
+  TRACESHARK_RETENTION_MAX_HOT_RECORDS: "0"
+  TRACESHARK_RETENTION_COMPACT_INTERVAL_SECS: "3600"
+  TRACESHARK_RETENTION_ARCHIVE_TO_S3: "true"
+  TRACESHARK_RETENTION_PRUNE_ARCHIVED_SEGMENTS: "false"
   # Optional remote S3-compatible WORM archival (credentials live in traceshark-secrets):
   # TRACESHARK_S3_ENDPOINT: "https://s3.us-east-1.amazonaws.com"
   # TRACESHARK_S3_BUCKET: "my-traceshark-worm"

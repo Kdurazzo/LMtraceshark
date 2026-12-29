@@ -1,5 +1,6 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod demo;
+pub mod otlp_grpc;
 pub mod proxy;

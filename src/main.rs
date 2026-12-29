@@ -1,4 +1,4 @@
-// Copyright 2026 TraceShark Contributors
+// Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
 mod api;
@@ -11,12 +11,16 @@ mod security;
 mod storage;
 
 use crate::api::AppState;
-use crate::capture::demo;
-use crate::config::{Config, RemoteConfig, DEFAULT_HOST, DEFAULT_PORT};
+use crate::capture::{demo, otlp_grpc};
+use crate::config::{
+    split_csv, AuthConfig, Config, RemoteConfig, RetentionConfig, DEFAULT_HOST,
+    DEFAULT_OTLP_GRPC_PORT, DEFAULT_PORT,
+};
 use crate::dissector::CaptureContext;
 use crate::filter::CompiledFilter;
 use crate::model::IngestionSource;
-use crate::storage::{remote, TraceStore};
+use crate::security::auth::AuthEngine;
+use crate::storage::{remote, retention, TraceStore};
 use clap::{Args, Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -27,7 +31,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "traceshark",
     version,
-    about = "Wireshark-inspired LLM reasoning trace analyzer with tamper-proof immutable ledger storage"
+    about = "Wireshark-inspired LLM reasoning trace analyzer with OIDC/RBAC, OTLP/gRPC, cold-tier retention, and tamper-proof immutable ledger storage"
 )]
 struct Cli {
     /// Directory for immutable ledger segments, Ed25519 keys, and derived SQLite index
@@ -36,6 +40,126 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args, Debug, Clone)]
+struct AuthCliArgs {
+    /// Static Admin Bearer token (full RBAC access)
+    #[arg(long, env = "TRACESHARK_API_TOKEN")]
+    api_token: Option<String>,
+
+    /// Static Collector service token (write/ingest/OTLP/proxy/S3-push only)
+    #[arg(long, env = "TRACESHARK_COLLECTOR_TOKEN")]
+    collector_token: Option<String>,
+
+    /// Static Analyst token (read/filter/flow/stats/export/verify/remote-pull)
+    #[arg(long, env = "TRACESHARK_ANALYST_TOKEN")]
+    analyst_token: Option<String>,
+
+    /// Static Auditor token (ledger verify, pubkey, range export, retention status)
+    #[arg(long, env = "TRACESHARK_AUDITOR_TOKEN")]
+    auditor_token: Option<String>,
+
+    /// OIDC Issuer URL (e.g. https://accounts.google.com or https://dex.internal)
+    #[arg(long, env = "TRACESHARK_OIDC_ISSUER")]
+    oidc_issuer: Option<String>,
+
+    /// Expected OIDC JWT audience (`aud`) claim
+    #[arg(long, env = "TRACESHARK_OIDC_AUDIENCE")]
+    oidc_audience: Option<String>,
+
+    /// Explicit OIDC JWKS URI override (auto-discovered via /.well-known/openid-configuration if omitted)
+    #[arg(long, env = "TRACESHARK_OIDC_JWKS_URI")]
+    oidc_jwks_uri: Option<String>,
+
+    /// Dotted JWT claim path holding roles/groups (default: roles)
+    #[arg(long, env = "TRACESHARK_OIDC_ROLE_CLAIM", default_value = "roles")]
+    oidc_role_claim: String,
+
+    /// Comma-separated OIDC group/role values mapped to Admin
+    #[arg(long, env = "TRACESHARK_OIDC_ADMIN_GROUPS", default_value = "")]
+    oidc_admin_groups: String,
+
+    /// Comma-separated OIDC group/role values mapped to Collector
+    #[arg(long, env = "TRACESHARK_OIDC_COLLECTOR_GROUPS", default_value = "")]
+    oidc_collector_groups: String,
+
+    /// Comma-separated OIDC group/role values mapped to Analyst
+    #[arg(long, env = "TRACESHARK_OIDC_ANALYST_GROUPS", default_value = "")]
+    oidc_analyst_groups: String,
+
+    /// Comma-separated OIDC group/role values mapped to Auditor
+    #[arg(long, env = "TRACESHARK_OIDC_AUDITOR_GROUPS", default_value = "")]
+    oidc_auditor_groups: String,
+
+    /// Optional fallback RBAC role when a valid OIDC JWT has no matching group (omit for fail-closed)
+    #[arg(long, env = "TRACESHARK_OIDC_DEFAULT_ROLE")]
+    oidc_default_role: Option<String>,
+
+    /// Allow plain HTTP for non-loopback OIDC discovery/JWKS (dev only; HTTPS enforced by default)
+    #[arg(long, env = "TRACESHARK_ALLOW_INSECURE_OIDC_HTTP", default_value_t = false)]
+    allow_insecure_oidc_http: bool,
+}
+
+impl AuthCliArgs {
+    fn into_config(self) -> AuthConfig {
+        AuthConfig {
+            admin_token: self.api_token,
+            collector_token: self.collector_token,
+            analyst_token: self.analyst_token,
+            auditor_token: self.auditor_token,
+            oidc_issuer: self.oidc_issuer,
+            oidc_audience: self.oidc_audience,
+            oidc_jwks_uri: self.oidc_jwks_uri,
+            oidc_role_claim: self.oidc_role_claim,
+            oidc_admin_groups: split_csv(&self.oidc_admin_groups),
+            oidc_collector_groups: split_csv(&self.oidc_collector_groups),
+            oidc_analyst_groups: split_csv(&self.oidc_analyst_groups),
+            oidc_auditor_groups: split_csv(&self.oidc_auditor_groups),
+            oidc_default_role: self.oidc_default_role,
+            allow_insecure_oidc_http: self.allow_insecure_oidc_http,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+struct RetentionCliArgs {
+    /// Days to retain rows in the hot SQLite index (0 = unlimited)
+    #[arg(long, env = "TRACESHARK_RETENTION_HOT_DAYS", default_value_t = 30)]
+    retention_hot_days: u64,
+
+    /// Maximum rows retained in the hot SQLite index (0 = unlimited)
+    #[arg(long, env = "TRACESHARK_RETENTION_MAX_HOT_RECORDS", default_value_t = 0)]
+    retention_max_hot_records: u64,
+
+    /// Background compaction interval in seconds (0 = manual/on-demand only)
+    #[arg(long, env = "TRACESHARK_RETENTION_COMPACT_INTERVAL_SECS", default_value_t = 0)]
+    retention_compact_interval_secs: u64,
+
+    /// Archive immutable segments to configured S3/WORM bucket during compaction
+    #[arg(long, env = "TRACESHARK_RETENTION_ARCHIVE_TO_S3", default_value_t = true)]
+    retention_archive_to_s3: bool,
+
+    /// Retire completed local cold .tslog segments after archival (writes Ed25519-signed Cold-Tier Anchor)
+    #[arg(long, env = "TRACESHARK_RETENTION_PRUNE_ARCHIVED_SEGMENTS", default_value_t = false)]
+    retention_prune_archived_segments: bool,
+
+    /// Explicit override allowing local segment pruning without S3 archival (NOT recommended)
+    #[arg(long, env = "TRACESHARK_RETENTION_ALLOW_LOCAL_PRUNE_WITHOUT_S3", default_value_t = false)]
+    retention_allow_local_prune_without_s3: bool,
+}
+
+impl RetentionCliArgs {
+    fn into_config(self) -> RetentionConfig {
+        RetentionConfig {
+            hot_days: self.retention_hot_days,
+            max_hot_records: self.retention_max_hot_records,
+            compact_interval_secs: self.retention_compact_interval_secs,
+            archive_to_s3: self.retention_archive_to_s3,
+            prune_archived_segments: self.retention_prune_archived_segments,
+            allow_local_prune_without_s3: self.retention_allow_local_prune_without_s3,
+        }
+    }
 }
 
 #[derive(Args, Debug, Clone)]
@@ -132,26 +256,44 @@ enum RemoteCommand {
 }
 
 #[derive(Subcommand, Debug)]
+enum RetentionCommand {
+    /// Inspect hot index footprint, local ledger size, and Cold-Tier Continuity Anchor
+    Status {
+        #[command(flatten)]
+        retention: RetentionCliArgs,
+        #[command(flatten)]
+        remote: RemoteCliArgs,
+    },
+    /// Execute hot SQLite compaction and optional S3 cold-tier segment retirement
+    Run {
+        #[command(flatten)]
+        retention: RetentionCliArgs,
+        #[command(flatten)]
+        remote: RemoteCliArgs,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum Commands {
-    /// Launch the TraceShark server, Web UI, OTLP collector, and reverse-proxy tap
+    /// Launch the TraceShark HTTP/UI server, OTLP/gRPC collector, and reverse-proxy tap
     Serve {
         /// Listen host IP (combined with --port unless --bind is explicitly set)
         #[arg(long, env = "TRACESHARK_HOST", default_value = DEFAULT_HOST)]
         host: String,
 
-        /// Listen TCP port (defaults to 9740 to avoid conflicts with 8080/3000/5000)
+        /// Listen HTTP/UI TCP port (defaults to 9740 to avoid conflicts with 8080/3000/5000)
         #[arg(short, long, env = "TRACESHARK_PORT", default_value_t = DEFAULT_PORT)]
         port: u16,
 
-        /// Explicit host:port bind address (overrides --host and --port when set)
+        /// Explicit host:port HTTP bind address (overrides --host and --port when set)
         #[arg(long, env = "TRACESHARK_BIND")]
         bind: Option<SocketAddr>,
 
-        /// Optional Bearer token required for API/WebSocket/Ingest requests
-        #[arg(long, env = "TRACESHARK_API_TOKEN")]
-        api_token: Option<String>,
+        /// OTLP/gRPC TraceService TCP port (defaults to 4317; set to 0 to disable)
+        #[arg(long, env = "TRACESHARK_OTLP_GRPC_PORT", default_value_t = DEFAULT_OTLP_GRPC_PORT)]
+        otlp_grpc_port: u16,
 
-        /// Maximum HTTP request body size in bytes (default 16 MiB)
+        /// Maximum HTTP/gRPC request body size in bytes (default 16 MiB)
         #[arg(long, env = "TRACESHARK_MAX_BODY_BYTES", default_value_t = 16 * 1024 * 1024)]
         max_body_bytes: usize,
 
@@ -176,7 +318,13 @@ enum Commands {
         cors_origin: Option<String>,
 
         #[command(flatten)]
-        remote: RemoteCliArgs,
+        auth: Box<AuthCliArgs>,
+
+        #[command(flatten)]
+        remote: Box<RemoteCliArgs>,
+
+        #[command(flatten)]
+        retention: RetentionCliArgs,
     },
 
     /// Replicate immutable logs to/from remote S3-compatible storage or a remote TraceShark collector
@@ -185,7 +333,13 @@ enum Commands {
         action: RemoteCommand,
     },
 
-    /// Cryptographically verify the entire immutable SHA-256 hash chain and Ed25519 signatures
+    /// Manage hot-index retention and cold-tier archival compaction
+    Retention {
+        #[command(subcommand)]
+        action: RetentionCommand,
+    },
+
+    /// Cryptographically verify the entire immutable SHA-256 hash chain, Cold-Tier Anchor, and Ed25519 signatures
     Verify {
         /// Output full verification report as JSON
         #[arg(long, default_value_t = false)]
@@ -235,21 +389,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             host,
             port,
             bind,
-            api_token,
+            otlp_grpc_port,
             max_body_bytes,
             no_redact,
             redact_pii,
             read_only,
             seed_demo,
             cors_origin,
+            auth: auth_args,
             remote: remote_args,
+            retention: retention_args,
         } => {
             let bind_addr = Config::resolve_bind_addr(bind, &host, port)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            let grpc_host = bind_addr.ip().to_string();
+            let otlp_grpc_addr = if read_only {
+                None
+            } else {
+                Config::resolve_grpc_addr(&grpc_host, otlp_grpc_port)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+            };
+
+            let auth_cfg = auth_args.into_config();
             let remote_cfg = remote_args.into_config();
+            let retention_cfg = retention_args.into_config();
             let redact_secrets = !no_redact;
 
-            // Default to read-only local analyzer mode if user explicitly passed --read-only
             let store = TraceStore::open(&cli.data_dir, redact_secrets, redact_pii, read_only)?;
 
             if seed_demo && !read_only && store.head_seq() == 0 {
@@ -263,8 +428,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let config = Config {
                 bind_addr,
+                otlp_grpc_addr,
                 data_dir: cli.data_dir.clone(),
-                api_token,
+                auth: auth_cfg.clone(),
                 max_body_bytes,
                 redact_secrets,
                 redact_pii,
@@ -274,13 +440,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 allowed_proxy_hosts: Config::default_allowed_proxy_hosts(),
                 cors_origin,
                 remote: remote_cfg.clone(),
+                retention: retention_cfg.clone(),
             };
 
             let http_client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(120))
                 .build()?;
 
+            let auth_engine = AuthEngine::new(auth_cfg, http_client.clone());
             let last_remote_sync = Arc::new(Mutex::new(None));
+            let last_compaction = Arc::new(Mutex::new(None));
+
+            // Spawn OTLP/gRPC TraceService server if enabled
+            if let Some(grpc_addr) = otlp_grpc_addr {
+                let grpc_store = store.clone();
+                let grpc_auth = auth_engine.clone();
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        otlp_grpc::serve_otlp_grpc(grpc_addr, grpc_store, grpc_auth, max_body_bytes)
+                            .await
+                    {
+                        tracing::error!(error = %err, bind = %grpc_addr, "OTLP/gRPC server error");
+                    }
+                });
+            }
 
             // Spawn background auto-push to remote S3 storage if configured
             if remote_cfg.s3_auto_push_secs > 0 && remote_cfg.s3_configured() {
@@ -359,20 +542,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
+            // Spawn background retention & cold-tier compaction task if scheduled
+            if retention_cfg.compact_interval_secs > 0 && !read_only {
+                let bg_client = http_client.clone();
+                let bg_store = store.clone();
+                let bg_ret = retention_cfg.clone();
+                let bg_rem = remote_cfg.clone();
+                let bg_last = last_compaction.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                        bg_ret.compact_interval_secs.max(60),
+                    ));
+                    // Skip immediate tick on startup
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        match retention::run_compaction(&bg_client, &bg_store, &bg_ret, &bg_rem)
+                            .await
+                        {
+                            Ok(rep) => {
+                                tracing::info!(
+                                    pruned = rep.hot_rows_pruned,
+                                    retired = rep.cold_segments_retired.len(),
+                                    "completed scheduled retention & cold-tier compaction"
+                                );
+                                if let Ok(mut g) = bg_last.lock() {
+                                    *g = Some(rep);
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "scheduled retention compaction failed");
+                            }
+                        }
+                    }
+                });
+            }
+
             let state = AppState {
                 config: Arc::new(config),
                 store: store.clone(),
+                auth: auth_engine.clone(),
                 http_client,
                 last_remote_sync,
+                last_compaction,
             };
 
             let app = api::build_router(state);
 
             tracing::info!(
                 bind = %bind_addr,
+                otlp_grpc = ?otlp_grpc_addr,
                 data_dir = %cli.data_dir.display(),
                 head_seq = store.head_seq(),
                 read_only = store.is_read_only(),
+                auth_enabled = auth_engine.is_enabled(),
+                oidc_enabled = auth_engine.oidc_enabled(),
                 key_id = %store.signer_key_id(),
                 "TraceShark listening"
             );
@@ -418,6 +642,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             std::process::exit(2);
                         }
                     }
+                }
+            }
+        }
+
+        Commands::Retention { action } => {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()?;
+            match action {
+                RetentionCommand::Status {
+                    retention: ret_args,
+                    remote: rem_args,
+                } => {
+                    let store = TraceStore::open(&cli.data_dir, true, false, true)?;
+                    let status = retention::get_retention_status(
+                        &store,
+                        &ret_args.into_config(),
+                        &rem_args.into_config(),
+                    )
+                    .map_err(std::io::Error::other)?;
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                }
+                RetentionCommand::Run {
+                    retention: ret_args,
+                    remote: rem_args,
+                } => {
+                    let store = TraceStore::open(&cli.data_dir, true, false, false)?;
+                    let report = retention::run_compaction(
+                        &client,
+                        &store,
+                        &ret_args.into_config(),
+                        &rem_args.into_config(),
+                    )
+                    .await
+                    .map_err(std::io::Error::other)?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
                 }
             }
         }
