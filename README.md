@@ -1,12 +1,12 @@
-# TraceShark — LLM Reasoning Trace Analyzer
+# LMTraceShark — LLM Reasoning Trace Analyzer
 
-**Wireshark-grade visibility, protocol dissection, display filtering, multi-user OIDC/RBAC, native OTLP/gRPC (`:4317`), cold-tier retention compaction, remote immutable archival, and local cryptographic analysis for multi-LLM reasoning traces, tool calls, skills, and agentic flows.**
+**AI Language Model focused Wireshark-grade visibility, protocol dissection, display filtering, multi-user OIDC/RBAC, native OTLP/gRPC (`:4317`), cold-tier retention compaction, remote immutable archival, and local cryptographic analysis for multi-LLM reasoning traces, tool calls, skills, and agentic flows.**
 
 Copyright 2026 Ken@Durazzo.us. Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
 ---
 
-## Why TraceShark?
+## Why LMTraceShark?
 
 Modern AI systems rarely make a single isolated prompt call. An agentic workflow routinely spans **multiple LLM providers** (Anthropic Claude Extended Thinking, OpenAI o3/o4 Responses API, Google Gemini Thought Summaries, DeepSeek R1, local Ollama/vLLM models), executes **tool calls**, loads **skills**, delegates to **subagents**, and fails over across endpoints.
 
