@@ -3,10 +3,16 @@
 
 use crate::api::AppState;
 use crate::capture::demo;
+use crate::capture::remote_puller::validate_pull_source;
+use crate::config::{PullSourceKind, RemotePullSource};
 use crate::dissector::{self, CaptureContext};
 use crate::filter::{fields, CompiledFilter, FilterValidation};
 use crate::model::{FrameStatus, IngestionSource, SealedRecord, TraceSummary};
 use crate::security::auth::Principal;
+use crate::settings::{
+    apply_settings_update, PersistedSettings, SanitizedPullSource, SanitizedSettings,
+    SettingsUpdateRequest,
+};
 use crate::storage::{remote, retention};
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
@@ -48,28 +54,31 @@ pub async fn get_info(
     Extension(principal): Extension<Principal>,
 ) -> impl IntoResponse {
     let total = state.store.count().unwrap_or(0);
-    let upstreams: Vec<String> = state.config.proxy_upstreams.keys().cloned().collect();
+    let cfg = state.config.read().await.clone();
+    let upstreams: Vec<String> = cfg.proxy_upstreams.keys().cloned().collect();
     Json(serde_json::json!({
         "name": "TraceShark",
         "version": env!("CARGO_PKG_VERSION"),
         "license": "Apache-2.0",
-        "bind_addr": state.config.bind_addr.to_string(),
-        "otlp_grpc_addr": state.config.otlp_grpc_addr.map(|a| a.to_string()),
+        "bind_addr": state.running.bind_addr,
+        "otlp_grpc_addr": state.running.otlp_grpc_addr,
         "total_traces": total,
         "head_seq": state.store.head_seq(),
         "head_hash": state.store.head_hash(),
         "signer_key_id": state.store.signer_key_id(),
         "public_key_hex": state.store.public_key_hex(),
-        "redact_secrets": state.config.redact_secrets,
-        "redact_pii": state.config.redact_pii,
+        "redact_secrets": cfg.redact_secrets,
+        "redact_pii": cfg.redact_pii,
         "read_only": state.store.is_read_only(),
-        "auth_enabled": state.auth.is_enabled(),
-        "oidc_enabled": state.auth.oidc_enabled(),
-        "oidc_issuer": state.auth.oidc_issuer(),
+        "config_locked": cfg.lock_config,
+        "auth_enabled": state.auth.is_enabled().await,
+        "oidc_enabled": state.auth.oidc_enabled().await,
+        "oidc_issuer": state.auth.oidc_issuer().await,
         "principal": principal,
         "proxy_providers": upstreams,
-        "remote_s3_configured": state.config.remote.s3_configured(),
-        "remote_collector_configured": state.config.remote.collector_configured(),
+        "pull_sources_count": cfg.pull_sources.len(),
+        "remote_s3_configured": cfg.remote.s3_configured(),
+        "remote_collector_configured": cfg.remote.collector_configured(),
     }))
 }
 
@@ -704,7 +713,7 @@ pub async fn export_ledger_range(
 
 /// Report remote S3 / remote collector configuration and last sync summary (never exposes secrets).
 pub async fn get_remote_status(State(state): State<AppState>) -> impl IntoResponse {
-    let r = &state.config.remote;
+    let r = state.config.read().await.remote.clone();
     let last = state
         .last_remote_sync
         .lock()
@@ -726,7 +735,8 @@ pub async fn get_remote_status(State(state): State<AppState>) -> impl IntoRespon
 }
 
 pub async fn trigger_remote_push(State(state): State<AppState>) -> impl IntoResponse {
-    match remote::push_to_s3(&state.http_client, &state.store, &state.config.remote).await {
+    let remote_cfg = state.config.read().await.remote.clone();
+    match remote::push_to_s3(&state.http_client, &state.store, &remote_cfg).await {
         Ok(res) => {
             if let Ok(mut guard) = state.last_remote_sync.lock() {
                 *guard = Some(res.clone());
@@ -754,15 +764,14 @@ pub async fn trigger_remote_pull(
         .and_then(|b| b.0.source)
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let remote_cfg = state.config.read().await.remote.clone();
 
     let result = if preferred == "s3"
-        || (preferred.is_empty()
-            && state.config.remote.s3_configured()
-            && !state.config.remote.collector_configured())
+        || (preferred.is_empty() && remote_cfg.s3_configured() && !remote_cfg.collector_configured())
     {
-        remote::pull_from_s3(&state.http_client, &state.store, &state.config.remote).await
-    } else if state.config.remote.collector_configured() {
-        remote::pull_from_collector(&state.http_client, &state.store, &state.config.remote).await
+        remote::pull_from_s3(&state.http_client, &state.store, &remote_cfg).await
+    } else if remote_cfg.collector_configured() {
+        remote::pull_from_collector(&state.http_client, &state.store, &remote_cfg).await
     } else {
         Err("No remote storage configured. Set TRACESHARK_REMOTE_COLLECTOR_URL or TRACESHARK_S3_* variables.".to_string())
     };
@@ -783,11 +792,11 @@ pub async fn trigger_remote_pull(
 }
 
 pub async fn get_retention_status(State(state): State<AppState>) -> impl IntoResponse {
-    match retention::get_retention_status(
-        &state.store,
-        &state.config.retention,
-        &state.config.remote,
-    ) {
+    let (ret_cfg, rem_cfg) = {
+        let cfg = state.config.read().await;
+        (cfg.retention.clone(), cfg.remote.clone())
+    };
+    match retention::get_retention_status(&state.store, &ret_cfg, &rem_cfg) {
         Ok(status) => {
             let last = state.last_compaction.lock().ok().and_then(|g| g.clone());
             (
@@ -808,14 +817,11 @@ pub async fn get_retention_status(State(state): State<AppState>) -> impl IntoRes
 }
 
 pub async fn trigger_retention_compact(State(state): State<AppState>) -> impl IntoResponse {
-    match retention::run_compaction(
-        &state.http_client,
-        &state.store,
-        &state.config.retention,
-        &state.config.remote,
-    )
-    .await
-    {
+    let (ret_cfg, rem_cfg) = {
+        let cfg = state.config.read().await;
+        (cfg.retention.clone(), cfg.remote.clone())
+    };
+    match retention::run_compaction(&state.http_client, &state.store, &ret_cfg, &rem_cfg).await {
         Ok(report) => {
             if let Ok(mut guard) = state.last_compaction.lock() {
                 *guard = Some(report.clone());
@@ -992,4 +998,301 @@ pub async fn seed_demo(State(state): State<AppState>) -> impl IntoResponse {
         })),
     )
         .into_response()
+}
+
+/// Return full sanitized runtime configuration (never exposes secrets or tokens).
+pub async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.config.read().await;
+    Json(SanitizedSettings::from_config(&cfg, &state.running)).into_response()
+}
+
+/// Validate, persist (`<data_dir>/settings.json` mode `0600`), and live hot-reload settings.
+pub async fn update_settings(
+    State(state): State<AppState>,
+    Json(req): Json<SettingsUpdateRequest>,
+) -> impl IntoResponse {
+    let mut cfg = state.config.write().await;
+    if cfg.lock_config {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "config_locked",
+                "message": "Configuration is locked (--lock-config / TRACESHARK_LOCK_CONFIG=true)"
+            })),
+        )
+            .into_response();
+    }
+
+    let next = match apply_settings_update(&cfg, req) {
+        Ok(n) => n,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Err(msg) = PersistedSettings::from_config(&next).save(&next.data_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+
+    *cfg = next.clone();
+    let sanitized = SanitizedSettings::from_config(&cfg, &state.running);
+    drop(cfg);
+
+    // Hot-reload live AuthEngine (RBAC/OIDC toggle & credentials) and pre-seal redaction flags
+    state.auth.reload(next.auth).await;
+    state
+        .store
+        .set_redaction(next.redact_secrets, next.redact_pii);
+
+    (StatusCode::OK, Json(sanitized)).into_response()
+}
+
+/// List configured direct LLM remote pull sources (sanitized) along with live cursor/poll status.
+pub async fn list_pullers(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.config.read().await;
+    let sources: Vec<SanitizedPullSource> = cfg
+        .pull_sources
+        .iter()
+        .map(SanitizedPullSource::from_source)
+        .collect();
+    let statuses = state.puller.statuses();
+    Json(serde_json::json!({
+        "sources": sources,
+        "statuses": statuses,
+        "locked": cfg.lock_config,
+        "read_only": state.store.is_read_only()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertPullSourceRequest {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: PullSourceKind,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+    pub endpoint_url: String,
+    #[serde(default = "default_auth_header_name")]
+    pub auth_header: String,
+    #[serde(default = "default_auth_scheme_name")]
+    pub auth_scheme: String,
+    pub auth_secret: Option<String>,
+    #[serde(default)]
+    pub clear_auth_secret: bool,
+    pub provider_hint: Option<String>,
+    pub trace_id_prefix: Option<String>,
+    #[serde(default)]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_pull_batch_limit")]
+    pub batch_limit: usize,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+fn default_auth_header_name() -> String {
+    "Authorization".to_string()
+}
+fn default_auth_scheme_name() -> String {
+    "Bearer".to_string()
+}
+fn default_pull_batch_limit() -> usize {
+    50
+}
+
+/// Create or update a direct LLM remote pull source and persist to `settings.json`.
+pub async fn upsert_puller(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertPullSourceRequest>,
+) -> impl IntoResponse {
+    let mut cfg = state.config.write().await;
+    if cfg.lock_config {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "config_locked",
+                "message": "Configuration is locked (--lock-config / TRACESHARK_LOCK_CONFIG=true)"
+            })),
+        )
+            .into_response();
+    }
+
+    let trimmed_id = req.id.trim().to_string();
+    let existing_pos = cfg.pull_sources.iter().position(|s| s.id == trimmed_id);
+    if existing_pos.is_none() && cfg.pull_sources.len() >= 64 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "maximum of 64 pull sources reached" })),
+        )
+            .into_response();
+    }
+
+    let existing_secret = existing_pos.and_then(|pos| cfg.pull_sources[pos].auth_secret.clone());
+
+    let resolved_secret = if req.clear_auth_secret {
+        None
+    } else if let Some(sec) = req.auth_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sec.to_string())
+    } else {
+        existing_secret
+    };
+
+    let cleaned_extra_headers: BTreeMap<String, String> = req
+        .extra_headers
+        .into_iter()
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect();
+
+    let src = RemotePullSource {
+        id: trimmed_id,
+        name: req.name.trim().to_string(),
+        kind: req.kind,
+        enabled: req.enabled,
+        endpoint_url: req.endpoint_url.trim().to_string(),
+        auth_header: req.auth_header.trim().to_string(),
+        auth_scheme: req.auth_scheme.trim().to_string(),
+        auth_secret: resolved_secret,
+        provider_hint: req
+            .provider_hint
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        trace_id_prefix: req
+            .trace_id_prefix
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        poll_interval_secs: req.poll_interval_secs,
+        batch_limit: req.batch_limit,
+        allow_insecure_http: req.allow_insecure_http,
+        extra_headers: cleaned_extra_headers,
+    };
+
+    if let Err(msg) = validate_pull_source(&src) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+
+    let mut next_sources = cfg.pull_sources.clone();
+    if let Some(pos) = existing_pos {
+        next_sources[pos] = src.clone();
+    } else {
+        next_sources.push(src.clone());
+    }
+
+    let mut next_cfg = cfg.clone();
+    next_cfg.pull_sources = next_sources;
+    if let Err(msg) = PersistedSettings::from_config(&next_cfg).save(&next_cfg.data_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    *cfg = next_cfg;
+
+    (StatusCode::OK, Json(SanitizedPullSource::from_source(&src))).into_response()
+}
+
+/// Remove a configured direct LLM remote pull source and persist `settings.json`.
+pub async fn delete_puller(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let mut cfg = state.config.write().await;
+    if cfg.lock_config {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "config_locked",
+                "message": "Configuration is locked (--lock-config / TRACESHARK_LOCK_CONFIG=true)"
+            })),
+        )
+            .into_response();
+    }
+
+    let before = cfg.pull_sources.len();
+    let mut next_cfg = cfg.clone();
+    next_cfg.pull_sources.retain(|s| s.id != id);
+    if next_cfg.pull_sources.len() == before {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("pull source '{}' not found", id) })),
+        )
+            .into_response();
+    }
+
+    if let Err(msg) = PersistedSettings::from_config(&next_cfg).save(&next_cfg.data_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    *cfg = next_cfg;
+    state.puller.remove_state(&id);
+
+    (StatusCode::OK, Json(serde_json::json!({ "deleted": id }))).into_response()
+}
+
+/// Immediately execute one outbound pull cycle against a specific configured LLM source.
+pub async fn poll_puller(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let src = {
+        let cfg = state.config.read().await;
+        cfg.pull_sources.iter().find(|s| s.id == id).cloned()
+    };
+    let Some(src) = src else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("pull source '{}' not found", id) })),
+        )
+            .into_response();
+    };
+
+    let report = state
+        .puller
+        .poll_source(&state.http_client, &state.store, &src)
+        .await;
+    (StatusCode::OK, Json(report)).into_response()
+}
+
+/// Immediately poll all enabled direct LLM remote pull sources.
+pub async fn poll_all_pullers(State(state): State<AppState>) -> impl IntoResponse {
+    let sources: Vec<RemotePullSource> = {
+        let cfg = state.config.read().await;
+        cfg.pull_sources
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect()
+    };
+    let mut reports = Vec::with_capacity(sources.len());
+    for src in &sources {
+        reports.push(
+            state
+                .puller
+                .poll_source(&state.http_client, &state.store, src)
+                .await,
+        );
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "reports": reports }))).into_response()
 }

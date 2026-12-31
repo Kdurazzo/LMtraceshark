@@ -175,7 +175,7 @@ struct CachedJwks {
 
 #[derive(Clone)]
 pub struct AuthEngine {
-    cfg: AuthConfig,
+    cfg: Arc<RwLock<AuthConfig>>,
     http: reqwest::Client,
     jwks_cache: Arc<RwLock<Option<CachedJwks>>>,
 }
@@ -183,17 +183,27 @@ pub struct AuthEngine {
 impl AuthEngine {
     pub fn new(cfg: AuthConfig, http: reqwest::Client) -> Self {
         Self {
-            cfg,
+            cfg: Arc::new(RwLock::new(cfg)),
             http,
             jwks_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Hot-reload RBAC / OIDC configuration at runtime (clears JWKS cache so new issuer/URI takes effect immediately).
+    pub async fn reload(&self, new_cfg: AuthConfig) {
+        {
+            let mut guard = self.cfg.write().await;
+            *guard = new_cfg;
+        }
+        let mut cache = self.jwks_cache.write().await;
+        *cache = None;
     }
 
     /// Construct an AuthEngine pre-loaded with a static JWKS (primarily for deterministic testing).
     #[cfg(test)]
     pub fn with_static_jwks(cfg: AuthConfig, jwks: JwkSet) -> Self {
         Self {
-            cfg,
+            cfg: Arc::new(RwLock::new(cfg)),
             http: reqwest::Client::new(),
             jwks_cache: Arc::new(RwLock::new(Some(CachedJwks {
                 jwks,
@@ -202,21 +212,22 @@ impl AuthEngine {
         }
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.cfg.is_enabled()
+    pub async fn is_enabled(&self) -> bool {
+        self.cfg.read().await.is_enabled()
     }
 
-    pub fn oidc_enabled(&self) -> bool {
-        self.cfg.oidc_enabled()
+    pub async fn oidc_enabled(&self) -> bool {
+        self.cfg.read().await.oidc_enabled()
     }
 
-    pub fn oidc_issuer(&self) -> Option<&str> {
-        self.cfg.oidc_issuer.as_deref()
+    pub async fn oidc_issuer(&self) -> Option<String> {
+        self.cfg.read().await.oidc_issuer.clone()
     }
 
     /// Authenticate a raw Bearer / `X-TraceShark-Token` credential into an RBAC [`Principal`].
     pub async fn authenticate(&self, token: Option<&str>) -> Result<Principal, String> {
-        if !self.cfg.is_enabled() {
+        let cfg = self.cfg.read().await.clone();
+        if !cfg.is_enabled() {
             return Ok(Principal::local_dev());
         }
 
@@ -225,7 +236,7 @@ impl AuthEngine {
         };
 
         // 1. Check constant-time static role-scoped service tokens
-        if let Some(admin) = &self.cfg.admin_token {
+        if let Some(admin) = &cfg.admin_token {
             if constant_time_eq(raw, admin) {
                 return Ok(Principal::new(
                     "token:admin",
@@ -236,7 +247,7 @@ impl AuthEngine {
                 ));
             }
         }
-        if let Some(collector) = &self.cfg.collector_token {
+        if let Some(collector) = &cfg.collector_token {
             if constant_time_eq(raw, collector) {
                 return Ok(Principal::new(
                     "token:collector",
@@ -247,7 +258,7 @@ impl AuthEngine {
                 ));
             }
         }
-        if let Some(analyst) = &self.cfg.analyst_token {
+        if let Some(analyst) = &cfg.analyst_token {
             if constant_time_eq(raw, analyst) {
                 return Ok(Principal::new(
                     "token:analyst",
@@ -258,7 +269,7 @@ impl AuthEngine {
                 ));
             }
         }
-        if let Some(auditor) = &self.cfg.auditor_token {
+        if let Some(auditor) = &cfg.auditor_token {
             if constant_time_eq(raw, auditor) {
                 return Ok(Principal::new(
                     "token:auditor",
@@ -271,14 +282,14 @@ impl AuthEngine {
         }
 
         // 2. OIDC JWT verification (RS256/RS384/RS512/ES256/ES384/EdDSA)
-        if self.cfg.oidc_enabled() && raw.split('.').count() == 3 {
-            return self.verify_oidc_jwt(raw).await;
+        if cfg.oidc_enabled() && raw.split('.').count() == 3 {
+            return self.verify_oidc_jwt(&cfg, raw).await;
         }
 
         Err("invalid credentials".to_string())
     }
 
-    async fn verify_oidc_jwt(&self, jwt: &str) -> Result<Principal, String> {
+    async fn verify_oidc_jwt(&self, cfg: &AuthConfig, jwt: &str) -> Result<Principal, String> {
         let header =
             decode_header(jwt).map_err(|e| format!("malformed JWT header: {}", e))?;
 
@@ -290,7 +301,23 @@ impl AuthEngine {
             ));
         }
 
-        let jwk = self.resolve_jwk(header.kid.as_deref()).await?;
+        let jwk = self.resolve_jwk(cfg, header.kid.as_deref()).await?;
+        if matches!(
+            jwk.common.public_key_use,
+            Some(jsonwebtoken::jwk::PublicKeyUse::Encryption)
+        ) {
+            return Err("refusing JWK with use='enc' for JWT signature verification".to_string());
+        }
+        if let Some(jwk_alg) = jwk.common.key_algorithm {
+            let expected = format!("{:?}", header.alg);
+            let actual = format!("{:?}", jwk_alg);
+            if actual != expected {
+                return Err(format!(
+                    "JWK key algorithm '{}' does not match JWT header algorithm '{}'",
+                    actual, expected
+                ));
+            }
+        }
         let decoding_key = DecodingKey::from_jwk(&jwk)
             .map_err(|e| format!("failed building decoding key from JWK: {}", e))?;
 
@@ -298,10 +325,10 @@ impl AuthEngine {
         validation.leeway = 60;
         validation.validate_exp = true;
         validation.validate_nbf = true;
-        if let Some(iss) = &self.cfg.oidc_issuer {
+        if let Some(iss) = &cfg.oidc_issuer {
             validation.set_issuer(&[iss.trim()]);
         }
-        if let Some(aud) = &self.cfg.oidc_audience {
+        if let Some(aud) = &cfg.oidc_audience {
             validation.set_audience(&[aud]);
         } else {
             validation.validate_aud = false;
@@ -325,7 +352,7 @@ impl AuthEngine {
             .and_then(Value::as_str)
             .map(String::from);
 
-        let role = self.resolve_role_from_claims(&claims)?;
+        let role = resolve_role_from_claims(cfg, &claims)?;
 
         Ok(Principal::new(
             format!("oidc:{}", sub),
@@ -336,8 +363,11 @@ impl AuthEngine {
         ))
     }
 
-    async fn resolve_jwk(&self, kid: Option<&str>) -> Result<jsonwebtoken::jwk::Jwk, String> {
-        // Check warm cache first; enforce minimum refresh cooldown to block unknown-kid IdP DoS
+    async fn resolve_jwk(
+        &self,
+        cfg: &AuthConfig,
+        kid: Option<&str>,
+    ) -> Result<jsonwebtoken::jwk::Jwk, String> {
         {
             let guard = self.jwks_cache.read().await;
             if let Some(cached) = guard.as_ref() {
@@ -353,40 +383,39 @@ impl AuthEngine {
             }
         }
 
-        // Refresh JWKS (handles initial boot and legitimate OIDC key rotation on unknown `kid`)
-        let fresh = self.fetch_jwks().await?;
+        let fresh = self.fetch_jwks(cfg).await?;
         let found = find_jwk(&fresh, kid)
             .ok_or_else(|| format!("no matching JWK found for kid {:?}", kid))?;
         Ok(found)
     }
 
-    async fn fetch_jwks(&self) -> Result<JwkSet, String> {
-        let jwks_uri = if let Some(explicit) = &self.cfg.oidc_jwks_uri {
-            validate_remote_url(explicit, self.cfg.allow_insecure_oidc_http)?
+    async fn fetch_jwks(&self, cfg: &AuthConfig) -> Result<JwkSet, String> {
+        const MAX_OIDC_BYTES: usize = 1024 * 1024;
+        let jwks_uri = if let Some(explicit) = &cfg.oidc_jwks_uri {
+            validate_remote_url(explicit, cfg.allow_insecure_oidc_http)?
                 .as_str()
                 .to_string()
-        } else if let Some(issuer) = &self.cfg.oidc_issuer {
+        } else if let Some(issuer) = &cfg.oidc_issuer {
             let clean = issuer.trim_end_matches('/');
             let disc_url = format!("{}/.well-known/openid-configuration", clean);
-            let validated = validate_remote_url(&disc_url, self.cfg.allow_insecure_oidc_http)?;
+            let validated = validate_remote_url(&disc_url, cfg.allow_insecure_oidc_http)?;
             let resp = self
                 .http
                 .get(validated)
                 .send()
                 .await
-                .map_err(|e| format!("OIDC discovery request failed: {}", e))?;
+                .map_err(|e| format!("OIDC discovery request failed: {}", e.without_url()))?;
             if !resp.status().is_success() {
                 return Err(format!("OIDC discovery returned HTTP {}", resp.status()));
             }
-            let doc: Value = resp
-                .json()
-                .await
+            let body = read_bounded_body(resp, MAX_OIDC_BYTES).await?;
+            let doc: Value = serde_json::from_slice(&body)
                 .map_err(|e| format!("invalid OIDC discovery JSON: {}", e))?;
             let uri = doc
                 .get("jwks_uri")
                 .and_then(Value::as_str)
                 .ok_or("OIDC discovery document missing jwks_uri")?;
-            validate_remote_url(uri, self.cfg.allow_insecure_oidc_http)?
+            validate_remote_url(uri, cfg.allow_insecure_oidc_http)?
                 .as_str()
                 .to_string()
         } else {
@@ -398,13 +427,12 @@ impl AuthEngine {
             .get(&jwks_uri)
             .send()
             .await
-            .map_err(|e| format!("JWKS fetch failed: {}", e))?;
+            .map_err(|e| format!("JWKS fetch failed: {}", e.without_url()))?;
         if !resp.status().is_success() {
             return Err(format!("JWKS endpoint returned HTTP {}", resp.status()));
         }
-        let jwks: JwkSet = resp
-            .json()
-            .await
+        let body = read_bounded_body(resp, MAX_OIDC_BYTES).await?;
+        let jwks: JwkSet = serde_json::from_slice(&body)
             .map_err(|e| format!("invalid JWKS JSON: {}", e))?;
 
         let mut guard = self.jwks_cache.write().await;
@@ -414,55 +442,78 @@ impl AuthEngine {
         });
         Ok(jwks)
     }
+}
 
-    fn resolve_role_from_claims(&self, claims: &Value) -> Result<Role, String> {
-        let mut extracted = Vec::new();
-
-        // Check configured claim path (supports dotted paths like `realm_access.roles`)
-        if !self.cfg.oidc_role_claim.is_empty() {
-            extract_claim_strings(claims, &self.cfg.oidc_role_claim, &mut extracted);
+async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "remote response Content-Length {} exceeds {} byte limit",
+                len, max_bytes
+            ));
         }
-        // Also inspect common standard OIDC group/role claims
-        for fallback in ["roles", "groups", "realm_access.roles", "traceshark_role"] {
-            if fallback != self.cfg.oidc_role_claim {
-                extract_claim_strings(claims, fallback, &mut extracted);
-            }
-        }
-
-        let has_any = |configured: &[String], defaults: &[&str]| -> bool {
-            let targets: Vec<String> = if configured.is_empty() {
-                defaults.iter().map(|s| s.to_string()).collect()
-            } else {
-                configured.to_vec()
-            };
-            extracted.iter().any(|c| {
-                let lc = c.to_ascii_lowercase();
-                targets.iter().any(|t| t.to_ascii_lowercase() == lc)
-            })
-        };
-
-        // Highest-privilege role match wins
-        if has_any(&self.cfg.oidc_admin_groups, &["traceshark-admin", "admin"]) {
-            return Ok(Role::Admin);
-        }
-        if has_any(&self.cfg.oidc_analyst_groups, &["traceshark-analyst", "analyst"]) {
-            return Ok(Role::Analyst);
-        }
-        if has_any(&self.cfg.oidc_collector_groups, &["traceshark-collector", "collector"]) {
-            return Ok(Role::Collector);
-        }
-        if has_any(&self.cfg.oidc_auditor_groups, &["traceshark-auditor", "auditor"]) {
-            return Ok(Role::Auditor);
-        }
-
-        if let Some(def) = &self.cfg.oidc_default_role {
-            if let Some(r) = Role::parse(def) {
-                return Ok(r);
-            }
-        }
-
-        Err("authenticated OIDC identity is not mapped to any TraceShark RBAC role".to_string())
     }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading response stream: {}", e.without_url()))?
+    {
+        if buf.len() + chunk.len() > max_bytes {
+            return Err(format!("remote response exceeded {} byte limit", max_bytes));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn resolve_role_from_claims(cfg: &AuthConfig, claims: &Value) -> Result<Role, String> {
+    let mut extracted = Vec::new();
+
+    if !cfg.oidc_role_claim.is_empty() {
+        extract_claim_strings(claims, &cfg.oidc_role_claim, &mut extracted);
+    }
+    for fallback in ["roles", "groups", "realm_access.roles", "traceshark_role"] {
+        if fallback != cfg.oidc_role_claim {
+            extract_claim_strings(claims, fallback, &mut extracted);
+        }
+    }
+
+    let has_any = |configured: &[String], defaults: &[&str]| -> bool {
+        let targets: Vec<String> = if configured.is_empty() {
+            defaults.iter().map(|s| s.to_string()).collect()
+        } else {
+            configured.to_vec()
+        };
+        extracted.iter().any(|c| {
+            let lc = c.to_ascii_lowercase();
+            targets.iter().any(|t| t.to_ascii_lowercase() == lc)
+        })
+    };
+
+    if has_any(&cfg.oidc_admin_groups, &["traceshark-admin", "admin"]) {
+        return Ok(Role::Admin);
+    }
+    if has_any(&cfg.oidc_analyst_groups, &["traceshark-analyst", "analyst"]) {
+        return Ok(Role::Analyst);
+    }
+    if has_any(
+        &cfg.oidc_collector_groups,
+        &["traceshark-collector", "collector"],
+    ) {
+        return Ok(Role::Collector);
+    }
+    if has_any(&cfg.oidc_auditor_groups, &["traceshark-auditor", "auditor"]) {
+        return Ok(Role::Auditor);
+    }
+
+    if let Some(def) = &cfg.oidc_default_role {
+        if let Some(r) = Role::parse(def) {
+            return Ok(r);
+        }
+    }
+
+    Err("authenticated OIDC identity is not mapped to any TraceShark RBAC role".to_string())
 }
 
 fn find_jwk(jwks: &JwkSet, kid: Option<&str>) -> Option<jsonwebtoken::jwk::Jwk> {
@@ -558,6 +609,7 @@ mod tests {
     async fn verifies_oidc_eddsa_jwt_and_maps_rbac_roles() {
         let (jwks, enc) = make_ed25519_jwk_and_encoding_key("key-2026");
         let cfg = AuthConfig {
+            enabled: true,
             oidc_issuer: Some("https://idp.example.com".into()),
             oidc_audience: Some("traceshark".into()),
             oidc_role_claim: "realm_access.roles".into(),
@@ -614,6 +666,7 @@ mod tests {
     async fn blocks_hmac_algorithm_confusion_attacks() {
         let (jwks, _) = make_ed25519_jwk_and_encoding_key("key-2026");
         let cfg = AuthConfig {
+            enabled: true,
             oidc_issuer: Some("https://idp.example.com".into()),
             oidc_audience: Some("traceshark".into()),
             ..AuthConfig::default()
@@ -643,6 +696,7 @@ mod tests {
     #[tokio::test]
     async fn enforces_role_scoped_static_tokens() {
         let cfg = AuthConfig {
+            enabled: true,
             admin_token: Some("adm-tok".into()),
             collector_token: Some("col-tok".into()),
             analyst_token: Some("ana-tok".into()),

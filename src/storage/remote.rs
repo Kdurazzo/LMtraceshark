@@ -44,14 +44,86 @@ pub struct RemoteSyncResult {
     pub verified: Option<LedgerVerificationReport>,
 }
 
-/// Enforce HTTPS for non-loopback remote endpoints unless explicitly overridden for local/internal dev.
+/// Check whether an IP address belongs to a blocked cloud-metadata, link-local,
+/// unspecified, or multicast range (SSRF defense for K8s, Docker, and cloud VMs).
+pub fn is_blocked_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.octets() == [100, 100, 100, 200] // Alibaba Cloud IMDS
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            // AWS EC2 IPv6 IMDSv2 (`fd00:ec2::254`)
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            let mapped_blocked = v6
+                .to_ipv4_mapped()
+                .map(|v4| is_blocked_ssrf_ip(std::net::IpAddr::V4(v4)))
+                .unwrap_or(false);
+            is_link_local
+                || is_aws_imds_v6
+                || mapped_blocked
+                || v6.is_unspecified()
+                || v6.is_multicast()
+        }
+    }
+}
+
+/// Validate a URL host string against cloud metadata hostnames (including trailing-dot FQDNs)
+/// and blocked IP ranges.
+pub fn check_ssrf_host(raw_host: &str) -> Result<(), String> {
+    let normalized = raw_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata.azure.com"
+            | "instance-data"
+            | "169.254.169.254"
+            | "100.100.100.200"
+    ) {
+        return Err(format!(
+            "refusing target '{}': cloud metadata endpoints are unconditionally blocked",
+            normalized
+        ));
+    }
+
+    let ip_candidate = normalized.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+        if is_blocked_ssrf_ip(ip) {
+            return Err(format!(
+                "refusing target '{}': cloud-metadata/link-local/unspecified IP blocked",
+                ip
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Enforce HTTPS + SSRF protection for non-loopback remote endpoints unless explicitly overridden
+/// for local/internal dev. Cloud metadata & link-local targets are unconditionally blocked.
 pub fn validate_remote_url(raw: &str, allow_insecure_http: bool) -> Result<Url, String> {
-    let url = Url::parse(raw).map_err(|e| format!("invalid remote URL '{}': {}", raw, e))?;
+    let url = Url::parse(raw.trim()).map_err(|e| format!("invalid remote URL '{}': {}", raw, e))?;
+    let host = url
+        .host_str()
+        .ok_or("remote URL must contain a host")?
+        .to_ascii_lowercase();
+    check_ssrf_host(&host)?;
+
     match url.scheme() {
         "https" => Ok(url),
         "http" => {
-            let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-            let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
+            let clean_host = host.trim_end_matches('.');
+            let is_loopback = clean_host == "127.0.0.1"
+                || clean_host == "localhost"
+                || clean_host == "::1"
+                || clean_host == "[::1]";
             if is_loopback || allow_insecure_http {
                 Ok(url)
             } else {

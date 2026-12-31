@@ -8,9 +8,11 @@ mod dissector;
 mod filter;
 mod model;
 mod security;
+mod settings;
 mod storage;
 
 use crate::api::AppState;
+use crate::capture::remote_puller::PullerManager;
 use crate::capture::{demo, otlp_grpc};
 use crate::config::{
     split_csv, AuthConfig, Config, RemoteConfig, RetentionConfig, DEFAULT_HOST,
@@ -20,21 +22,23 @@ use crate::dissector::CaptureContext;
 use crate::filter::CompiledFilter;
 use crate::model::IngestionSource;
 use crate::security::auth::AuthEngine;
+use crate::settings::PersistedSettings;
 use crate::storage::{remote, retention, TraceStore};
 use clap::{Args, Parser, Subcommand};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tokio::sync::RwLock;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "traceshark",
     version,
-    about = "Wireshark-inspired LLM reasoning trace analyzer with OIDC/RBAC, OTLP/gRPC, cold-tier retention, and tamper-proof immutable ledger storage"
+    about = "Wireshark-inspired LLM reasoning trace analyzer with Settings UI, direct LLM remote log pullers, optional OIDC/RBAC, OTLP/gRPC, cold-tier retention, and tamper-proof immutable ledger storage"
 )]
 struct Cli {
-    /// Directory for immutable ledger segments, Ed25519 keys, and derived SQLite index
+    /// Directory for immutable ledger segments, Ed25519 keys, settings.json, and derived SQLite index
     #[arg(long, env = "TRACESHARK_DATA_DIR", default_value = "./data")]
     data_dir: PathBuf,
 
@@ -44,6 +48,10 @@ struct Cli {
 
 #[derive(Args, Debug, Clone)]
 struct AuthCliArgs {
+    /// Enable RBAC & OIDC authentication (disabled by default; can also be toggled in the Settings menu)
+    #[arg(long, env = "TRACESHARK_AUTH_ENABLED", default_value_t = false)]
+    auth_enabled: bool,
+
     /// Static Admin Bearer token (full RBAC access)
     #[arg(long, env = "TRACESHARK_API_TOKEN")]
     api_token: Option<String>,
@@ -104,6 +112,7 @@ struct AuthCliArgs {
 impl AuthCliArgs {
     fn into_config(self) -> AuthConfig {
         AuthConfig {
+            enabled: self.auth_enabled,
             admin_token: self.api_token,
             collector_token: self.collector_token,
             analyst_token: self.analyst_token,
@@ -309,6 +318,10 @@ enum Commands {
         #[arg(long, env = "TRACESHARK_READ_ONLY", default_value_t = false)]
         read_only: bool,
 
+        /// Lock configuration to CLI/environment variables only (disables Settings UI mutations & ignores settings.json)
+        #[arg(long, env = "TRACESHARK_LOCK_CONFIG", default_value_t = false)]
+        lock_config: bool,
+
         /// Seed realistic multi-LLM demo flows on first boot if ledger is empty
         #[arg(long, env = "TRACESHARK_SEED_DEMO", default_value_t = false)]
         seed_demo: bool,
@@ -325,6 +338,16 @@ enum Commands {
 
         #[command(flatten)]
         retention: RetentionCliArgs,
+    },
+
+    /// Pull reasoning traces directly over outbound HTTPS from configured LLM / gateway pull sources
+    Pull {
+        /// Poll only a specific pull source ID (from `<data_dir>/settings.json`)
+        #[arg(long)]
+        source: Option<String>,
+        /// Poll all enabled pull sources (default when --source is omitted)
+        #[arg(long, default_value_t = false)]
+        all: bool,
     },
 
     /// Replicate immutable logs to/from remote S3-compatible storage or a remote TraceShark collector
@@ -394,30 +417,117 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_redact,
             redact_pii,
             read_only,
+            lock_config,
             seed_demo,
             cors_origin,
             auth: auth_args,
             remote: remote_args,
             retention: retention_args,
         } => {
-            let bind_addr = Config::resolve_bind_addr(bind, &host, port)
+            let initial_bind_addr = Config::resolve_bind_addr(bind, &host, port)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            let grpc_host = bind_addr.ip().to_string();
-            let otlp_grpc_addr = if read_only {
-                None
-            } else {
-                Config::resolve_grpc_addr(&grpc_host, otlp_grpc_port)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+
+            let cli_auth = auth_args.into_config();
+            let cli_auth_enabled = cli_auth.enabled;
+            let cli_read_only = read_only;
+            let cli_cors_origin = cors_origin.clone();
+
+            let mut config = Config {
+                host: initial_bind_addr.ip().to_string(),
+                port: initial_bind_addr.port(),
+                bind_addr: initial_bind_addr,
+                otlp_grpc_port,
+                otlp_grpc_addr: None,
+                data_dir: cli.data_dir.clone(),
+                auth: cli_auth.clone(),
+                max_body_bytes,
+                redact_secrets: !no_redact,
+                redact_pii,
+                read_only,
+                lock_config,
+                seed_demo,
+                proxy_upstreams: Config::default_proxy_upstreams(),
+                allowed_proxy_hosts: Config::default_allowed_proxy_hosts(),
+                cors_origin,
+                remote: remote_args.into_config(),
+                retention: retention_args.into_config(),
+                pull_sources: Vec::new(),
             };
 
-            let auth_cfg = auth_args.into_config();
-            let remote_cfg = remote_args.into_config();
-            let retention_cfg = retention_args.into_config();
-            let redact_secrets = !no_redact;
+            // Load persisted Settings UI overrides unless --lock-config is active.
+            // Security-critical CLI/env flags explicitly passed at startup always take precedence
+            // so a prior settings.json cannot silently disable --auth-enabled or --read-only.
+            if !lock_config {
+                match PersistedSettings::load_if_exists(&cli.data_dir) {
+                    Ok(Some(persisted)) => {
+                        persisted.apply_into_config(&mut config);
+                        if cli_auth_enabled {
+                            config.auth.enabled = true;
+                        }
+                        if cli_read_only {
+                            config.read_only = true;
+                        }
+                        if cli_cors_origin.is_some() {
+                            config.cors_origin = cli_cors_origin;
+                        }
+                        if cli_auth.admin_token.is_some() {
+                            config.auth.admin_token = cli_auth.admin_token;
+                        }
+                        if cli_auth.collector_token.is_some() {
+                            config.auth.collector_token = cli_auth.collector_token;
+                        }
+                        if cli_auth.analyst_token.is_some() {
+                            config.auth.analyst_token = cli_auth.analyst_token;
+                        }
+                        if cli_auth.auditor_token.is_some() {
+                            config.auth.auditor_token = cli_auth.auditor_token;
+                        }
+                        if cli_auth.oidc_issuer.is_some() {
+                            config.auth.oidc_issuer = cli_auth.oidc_issuer;
+                        }
+                        if cli_auth.oidc_jwks_uri.is_some() {
+                            config.auth.oidc_jwks_uri = cli_auth.oidc_jwks_uri;
+                        }
+                        tracing::info!(
+                            path = %PersistedSettings::path(&cli.data_dir).display(),
+                            "loaded persisted settings.json overrides"
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "ignoring invalid settings.json; using CLI/env defaults");
+                    }
+                }
+            }
 
-            let store = TraceStore::open(&cli.data_dir, redact_secrets, redact_pii, read_only)?;
+            if config.auth.enabled && !config.auth.has_credentials_configured() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Refusing startup with --auth-enabled / RBAC enabled and zero configured Admin token or OIDC Issuer/JWKS URI (lockout prevention)",
+                )
+                .into());
+            }
 
-            if seed_demo && !read_only && store.head_seq() == 0 {
+            let bind_addr = Config::resolve_bind_addr(bind, &config.host, config.port)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            let grpc_host = bind_addr.ip().to_string();
+            let otlp_grpc_addr = if config.read_only {
+                None
+            } else {
+                Config::resolve_grpc_addr(&grpc_host, config.otlp_grpc_port)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+            };
+            config.bind_addr = bind_addr;
+            config.otlp_grpc_addr = otlp_grpc_addr;
+
+            let store = TraceStore::open(
+                &cli.data_dir,
+                config.redact_secrets,
+                config.redact_pii,
+                config.read_only,
+            )?;
+
+            if seed_demo && !store.is_read_only() && store.head_seq() == 0 {
                 let frames = demo::generate_demo_frames();
                 let count = frames.len();
                 for f in frames {
@@ -426,30 +536,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::info!(seeded_frames = count, "seeded multi-LLM demo reasoning flows");
             }
 
-            let config = Config {
-                bind_addr,
-                otlp_grpc_addr,
-                data_dir: cli.data_dir.clone(),
-                auth: auth_cfg.clone(),
-                max_body_bytes,
-                redact_secrets,
-                redact_pii,
-                read_only,
-                seed_demo,
-                proxy_upstreams: Config::default_proxy_upstreams(),
-                allowed_proxy_hosts: Config::default_allowed_proxy_hosts(),
-                cors_origin,
-                remote: remote_cfg.clone(),
-                retention: retention_cfg.clone(),
-            };
-
+            // Explicitly disable automatic HTTP redirect following to prevent redirect-based
+            // SSRF bypasses and cross-origin custom header (e.g. x-api-key) leakage.
             let http_client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(120))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?;
 
-            let auth_engine = AuthEngine::new(auth_cfg, http_client.clone());
+            let auth_engine = AuthEngine::new(config.auth.clone(), http_client.clone());
+            let puller = PullerManager::open(&cli.data_dir);
             let last_remote_sync = Arc::new(Mutex::new(None));
             let last_compaction = Arc::new(Mutex::new(None));
+            let running = crate::settings::RunningSnapshot {
+                bind_addr: bind_addr.to_string(),
+                otlp_grpc_addr: otlp_grpc_addr.map(|a| a.to_string()),
+                read_only: config.read_only,
+                cors_origin: config.cors_origin.clone(),
+                max_body_bytes: config.max_body_bytes,
+            };
+            let grpc_max_body = config.max_body_bytes;
+            let shared_config = Arc::new(RwLock::new(config));
 
             // Spawn OTLP/gRPC TraceService server if enabled
             if let Some(grpc_addr) = otlp_grpc_addr {
@@ -457,7 +563,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let grpc_auth = auth_engine.clone();
                 tokio::spawn(async move {
                     if let Err(err) =
-                        otlp_grpc::serve_otlp_grpc(grpc_addr, grpc_store, grpc_auth, max_body_bytes)
+                        otlp_grpc::serve_otlp_grpc(grpc_addr, grpc_store, grpc_auth, grpc_max_body)
                             .await
                     {
                         tracing::error!(error = %err, bind = %grpc_addr, "OTLP/gRPC server error");
@@ -465,22 +571,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
-            // Spawn background auto-push to remote S3 storage if configured
-            if remote_cfg.s3_auto_push_secs > 0 && remote_cfg.s3_configured() {
+            // Dynamic background Direct LLM Remote Log Puller scheduler (hot-reloads from Settings)
+            {
                 let bg_client = http_client.clone();
                 let bg_store = store.clone();
-                let bg_cfg = remote_cfg.clone();
+                let bg_cfg = shared_config.clone();
+                let bg_puller = puller.clone();
+                tokio::spawn(async move {
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_secs(5));
+                    loop {
+                        interval.tick().await;
+                        if bg_store.is_read_only() {
+                            continue;
+                        }
+                        let sources = bg_cfg.read().await.pull_sources.clone();
+                        for src in sources {
+                            if bg_puller.is_due(&src) {
+                                let rep = bg_puller
+                                    .poll_source(&bg_client, &bg_store, &src)
+                                    .await;
+                                if let Some(err) = rep.error {
+                                    tracing::warn!(
+                                        source = %rep.source_id,
+                                        error = %err,
+                                        "scheduled direct LLM log pull failed"
+                                    );
+                                } else if rep.newly_sealed > 0 {
+                                    tracing::info!(
+                                        source = %rep.source_id,
+                                        newly_sealed = rep.newly_sealed,
+                                        duplicates = rep.duplicates_skipped,
+                                        "sealed traces from direct LLM remote log puller"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Dynamic background S3 auto-push scheduler (reads live Settings config)
+            {
+                let bg_client = http_client.clone();
+                let bg_store = store.clone();
+                let bg_cfg = shared_config.clone();
                 let bg_last = last_remote_sync.clone();
                 tokio::spawn(async move {
                     let mut last_pushed_seq = 0u64;
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
-                        bg_cfg.s3_auto_push_secs.max(5),
-                    ));
+                    let mut last_run = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(3600))
+                        .unwrap_or_else(std::time::Instant::now);
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_secs(5));
                     loop {
                         interval.tick().await;
+                        let remote_cfg = bg_cfg.read().await.remote.clone();
+                        if remote_cfg.s3_auto_push_secs == 0 || !remote_cfg.s3_configured() {
+                            continue;
+                        }
+                        let cadence = std::time::Duration::from_secs(
+                            remote_cfg.s3_auto_push_secs.max(5),
+                        );
+                        if last_run.elapsed() < cadence {
+                            continue;
+                        }
+                        last_run = std::time::Instant::now();
                         let head = bg_store.head_seq();
                         if head > last_pushed_seq {
-                            match remote::push_to_s3(&bg_client, &bg_store, &bg_cfg).await {
+                            match remote::push_to_s3(&bg_client, &bg_store, &remote_cfg).await {
                                 Ok(res) => {
                                     last_pushed_seq = res.head_seq;
                                     tracing::info!(
@@ -501,24 +660,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
-            // Spawn background auto-pull for analyzing remotely stored logs locally
-            if remote_cfg.remote_pull_interval_secs > 0
-                && (remote_cfg.collector_configured() || remote_cfg.s3_configured())
+            // Dynamic background remote collector / S3 mirror puller (reads live Settings config)
             {
                 let bg_client = http_client.clone();
                 let bg_store = store.clone();
-                let bg_cfg = remote_cfg.clone();
+                let bg_cfg = shared_config.clone();
                 let bg_last = last_remote_sync.clone();
                 tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
-                        bg_cfg.remote_pull_interval_secs.max(5),
-                    ));
+                    let mut last_run = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(3600))
+                        .unwrap_or_else(std::time::Instant::now);
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_secs(5));
                     loop {
                         interval.tick().await;
-                        let res = if bg_cfg.collector_configured() {
-                            remote::pull_from_collector(&bg_client, &bg_store, &bg_cfg).await
+                        let remote_cfg = bg_cfg.read().await.remote.clone();
+                        if remote_cfg.remote_pull_interval_secs == 0
+                            || (!remote_cfg.collector_configured() && !remote_cfg.s3_configured())
+                        {
+                            continue;
+                        }
+                        let cadence = std::time::Duration::from_secs(
+                            remote_cfg.remote_pull_interval_secs.max(5),
+                        );
+                        if last_run.elapsed() < cadence {
+                            continue;
+                        }
+                        last_run = std::time::Instant::now();
+                        let res = if remote_cfg.collector_configured() {
+                            remote::pull_from_collector(&bg_client, &bg_store, &remote_cfg).await
                         } else {
-                            remote::pull_from_s3(&bg_client, &bg_store, &bg_cfg).await
+                            remote::pull_from_s3(&bg_client, &bg_store, &remote_cfg).await
                         };
                         match res {
                             Ok(sync) => {
@@ -542,22 +714,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
-            // Spawn background retention & cold-tier compaction task if scheduled
-            if retention_cfg.compact_interval_secs > 0 && !read_only {
+            // Dynamic background retention & cold-tier compaction task (reads live Settings config)
+            {
                 let bg_client = http_client.clone();
                 let bg_store = store.clone();
-                let bg_ret = retention_cfg.clone();
-                let bg_rem = remote_cfg.clone();
+                let bg_cfg = shared_config.clone();
                 let bg_last = last_compaction.clone();
                 tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
-                        bg_ret.compact_interval_secs.max(60),
-                    ));
-                    // Skip immediate tick on startup
-                    interval.tick().await;
+                    let mut last_run = std::time::Instant::now();
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_secs(15));
                     loop {
                         interval.tick().await;
-                        match retention::run_compaction(&bg_client, &bg_store, &bg_ret, &bg_rem)
+                        if bg_store.is_read_only() {
+                            continue;
+                        }
+                        let (ret_cfg, rem_cfg) = {
+                            let c = bg_cfg.read().await;
+                            (c.retention.clone(), c.remote.clone())
+                        };
+                        if ret_cfg.compact_interval_secs == 0 {
+                            continue;
+                        }
+                        let cadence =
+                            std::time::Duration::from_secs(ret_cfg.compact_interval_secs.max(60));
+                        if last_run.elapsed() < cadence {
+                            continue;
+                        }
+                        last_run = std::time::Instant::now();
+                        match retention::run_compaction(&bg_client, &bg_store, &ret_cfg, &rem_cfg)
                             .await
                         {
                             Ok(rep) => {
@@ -579,9 +764,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let state = AppState {
-                config: Arc::new(config),
+                config: shared_config,
+                running,
                 store: store.clone(),
                 auth: auth_engine.clone(),
+                puller,
                 http_client,
                 last_remote_sync,
                 last_compaction,
@@ -595,8 +782,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 data_dir = %cli.data_dir.display(),
                 head_seq = store.head_seq(),
                 read_only = store.is_read_only(),
-                auth_enabled = auth_engine.is_enabled(),
-                oidc_enabled = auth_engine.oidc_enabled(),
+                lock_config = lock_config,
+                auth_enabled = auth_engine.is_enabled().await,
+                oidc_enabled = auth_engine.oidc_enabled().await,
                 key_id = %store.signer_key_id(),
                 "TraceShark listening"
             );
@@ -605,9 +793,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             axum::serve(listener, app).await?;
         }
 
+        Commands::Pull { source, all } => {
+            let persisted = PersistedSettings::load_if_exists(&cli.data_dir)
+                .map_err(std::io::Error::other)?
+                .unwrap_or_default();
+            let store = TraceStore::open(
+                &cli.data_dir,
+                persisted.redact_secrets,
+                persisted.redact_pii,
+                false,
+            )?;
+            let puller = PullerManager::open(&cli.data_dir);
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+
+            let targets: Vec<_> = if let Some(ref id) = source {
+                persisted
+                    .pull_sources
+                    .into_iter()
+                    .filter(|s| &s.id == id)
+                    .collect()
+            } else if all {
+                persisted.pull_sources
+            } else {
+                persisted
+                    .pull_sources
+                    .into_iter()
+                    .filter(|s| s.enabled)
+                    .collect()
+            };
+
+            if targets.is_empty() {
+                eprintln!(
+                    "No matching pull sources configured in {}. Add one via the Settings UI.",
+                    PersistedSettings::path(&cli.data_dir).display()
+                );
+                std::process::exit(1);
+            }
+
+            let mut reports = Vec::with_capacity(targets.len());
+            for src in &targets {
+                reports.push(puller.poll_source(&client, &store, src).await);
+            }
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+        }
+
         Commands::Remote { action } => {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(120))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?;
             match action {
                 RemoteCommand::Push { remote: r_args } => {
@@ -649,6 +885,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Retention { action } => {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(120))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?;
             match action {
                 RetentionCommand::Status {

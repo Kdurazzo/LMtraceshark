@@ -3,7 +3,7 @@
 
 import type { LedgerVerificationReport, ServerInfo } from "../types";
 
-export type ActiveTab = "inspector" | "flow" | "stats" | "audit";
+export type ActiveTab = "inspector" | "flow" | "stats" | "audit" | "settings";
 
 interface ToolbarProps {
   activeTab: ActiveTab;
@@ -35,6 +35,8 @@ export function Toolbar({
   onSignOut,
 }: ToolbarProps) {
   const ledgerOk = ledgerReport ? ledgerReport.valid : true;
+  const canAccessSettings =
+    !info?.auth_enabled || !info?.principal || info.principal.role === "admin";
 
   return (
     <header className="toolbar">
@@ -67,7 +69,7 @@ export function Toolbar({
         </svg>
         <h1 className="brand-title">
           TraceShark
-          <span className="version-tag">v{info?.version ?? "0.1.0"}</span>
+          <span className="version-tag">v{info?.version ?? "0.3.0"}</span>
           {info?.read_only && (
             <span className="badge badge-info" title="Read-only local analyzer mirror mode">
               Read-Only Mirror
@@ -105,6 +107,15 @@ export function Toolbar({
         >
           Capture, Sync &amp; Audit
         </button>
+        {canAccessSettings && (
+          <button
+            id="tab-settings"
+            className={`nav-tab ${activeTab === "settings" ? "active" : ""}`}
+            onClick={() => onTabChange("settings")}
+          >
+            Settings
+          </button>
+        )}
       </nav>
 
       <div className="toolbar-actions">

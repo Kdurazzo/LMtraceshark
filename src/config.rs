@@ -1,7 +1,8 @@
 // Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -12,8 +13,15 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_OTLP_GRPC_PORT: u16 = 4317;
 
 /// Multi-user OIDC + RBAC configuration.
-#[derive(Debug, Clone, Default)]
+///
+/// Disabled by default (`enabled: false`) for frictionless out-of-the-box local and container
+/// workflows; can be enabled anytime via `--auth-enabled` / `TRACESHARK_AUTH_ENABLED=true` or
+/// toggled directly from the Settings menu.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AuthConfig {
+    /// Master switch for RBAC & OIDC enforcement (default: `false`)
+    pub enabled: bool,
     /// Static admin Bearer token (full RBAC privileges)
     pub admin_token: Option<String>,
     /// Static collector service token (ingest / OTLP / proxy / S3 push only)
@@ -39,29 +47,65 @@ pub struct AuthConfig {
     pub oidc_analyst_groups: Vec<String>,
     /// Group/role claim values mapped to Auditor
     pub oidc_auditor_groups: Vec<String>,
-    /// Optional fallback role if a valid OIDC JWT matches no explicit group (`none` = fail-closed)
+    /// Optional fallback role if a valid OIDC JWT matches no explicit group (`None` = fail-closed)
     pub oidc_default_role: Option<String>,
     /// Allow plain HTTP OIDC discovery/JWKS on non-loopback hosts (dev only)
     pub allow_insecure_oidc_http: bool,
 }
 
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            admin_token: None,
+            collector_token: None,
+            analyst_token: None,
+            auditor_token: None,
+            oidc_issuer: None,
+            oidc_audience: None,
+            oidc_jwks_uri: None,
+            oidc_role_claim: "roles".to_string(),
+            oidc_admin_groups: Vec::new(),
+            oidc_collector_groups: Vec::new(),
+            oidc_analyst_groups: Vec::new(),
+            oidc_auditor_groups: Vec::new(),
+            oidc_default_role: None,
+            allow_insecure_oidc_http: false,
+        }
+    }
+}
+
 impl AuthConfig {
     pub fn is_enabled(&self) -> bool {
-        self.admin_token.is_some()
-            || self.collector_token.is_some()
-            || self.analyst_token.is_some()
-            || self.auditor_token.is_some()
-            || self.oidc_issuer.is_some()
-            || self.oidc_jwks_uri.is_some()
+        self.enabled
     }
 
     pub fn oidc_enabled(&self) -> bool {
-        self.oidc_issuer.is_some() || self.oidc_jwks_uri.is_some()
+        self.enabled && (self.oidc_issuer.is_some() || self.oidc_jwks_uri.is_some())
+    }
+
+    /// Guardrail preventing an admin from enabling RBAC/OIDC with zero valid credentials.
+    pub fn has_credentials_configured(&self) -> bool {
+        self.admin_token
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            || self
+                .oidc_issuer
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            || self
+                .oidc_jwks_uri
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
     }
 }
 
 /// Retention & Cold-Tier Compaction policy.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RetentionConfig {
     /// Days to retain records in the hot derived SQLite index (`0` = unlimited)
     pub hot_days: u64,
@@ -91,7 +135,8 @@ impl Default for RetentionConfig {
 }
 
 /// Remote ledger storage & synchronization configuration.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemoteConfig {
     pub s3_endpoint: Option<String>,
     pub s3_bucket: Option<String>,
@@ -107,16 +152,119 @@ pub struct RemoteConfig {
     pub allow_insecure_http: bool,
 }
 
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            s3_endpoint: None,
+            s3_bucket: None,
+            s3_region: "us-east-1".to_string(),
+            s3_prefix: "traceshark/".to_string(),
+            s3_access_key_id: None,
+            s3_secret_access_key: None,
+            s3_session_token: None,
+            s3_auto_push_secs: 0,
+            remote_collector_url: None,
+            remote_collector_token: None,
+            remote_pull_interval_secs: 0,
+            allow_insecure_http: false,
+        }
+    }
+}
+
 impl RemoteConfig {
     pub fn s3_configured(&self) -> bool {
-        self.s3_endpoint.is_some()
-            && self.s3_bucket.is_some()
-            && self.s3_access_key_id.is_some()
-            && self.s3_secret_access_key.is_some()
+        self.s3_endpoint
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+            && self
+                .s3_bucket
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+            && self
+                .s3_access_key_id
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+            && self
+                .s3_secret_access_key
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
     }
 
     pub fn collector_configured(&self) -> bool {
-        self.remote_collector_url.is_some()
+        self.remote_collector_url
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+    }
+}
+
+/// Supported outbound direct LLM / gateway log pull connector types.
+///
+/// Outbound pullers work identically whether TraceShark runs locally, in Docker, or inside
+/// Kubernetes—requiring zero inbound ports exposed to the LLM provider or gateway.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PullSourceKind {
+    #[default]
+    OpenaiStoredCompletions,
+    LitellmLogs,
+    Langfuse,
+    Langsmith,
+    GatewayHttp,
+    GenericHttp,
+}
+
+/// Configuration for a single outbound direct LLM / gateway trace pull source.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemotePullSource {
+    pub id: String,
+    pub name: String,
+    pub kind: PullSourceKind,
+    pub enabled: bool,
+    pub endpoint_url: String,
+    /// HTTP header carrying the credential (e.g. `Authorization`, `x-api-key`)
+    pub auth_header: String,
+    /// Optional prefix before credential value (e.g. `Bearer`, `Basic`, or empty for raw API key)
+    pub auth_scheme: String,
+    /// Secret API key / token (stored in 0600 settings.json, NEVER returned in GET responses)
+    pub auth_secret: Option<String>,
+    /// Optional provider hint for generic feeds (`openai`, `anthropic`, `gemini`, `deepseek`, `ollama`, `otel`)
+    pub provider_hint: Option<String>,
+    /// Optional trace_id prefix for grouping pulled items
+    pub trace_id_prefix: Option<String>,
+    /// Background polling interval in seconds (`0` = manual on-demand only; minimum active interval 10s)
+    pub poll_interval_secs: u64,
+    /// Max records fetched per poll cycle (1..=500)
+    pub batch_limit: usize,
+    /// Allow plain HTTP for non-loopback internal gateways (HTTPS enforced by default)
+    pub allow_insecure_http: bool,
+    /// Optional non-secret extra headers (e.g. `OpenAI-Organization`, `OpenAI-Project`)
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl Default for RemotePullSource {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: PullSourceKind::OpenaiStoredCompletions,
+            enabled: true,
+            endpoint_url: String::new(),
+            auth_header: "Authorization".to_string(),
+            auth_scheme: "Bearer".to_string(),
+            auth_secret: None,
+            provider_hint: None,
+            trace_id_prefix: None,
+            poll_interval_secs: 60,
+            batch_limit: 50,
+            allow_insecure_http: false,
+            extra_headers: BTreeMap::new(),
+        }
     }
 }
 
@@ -124,7 +272,10 @@ impl RemoteConfig {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct Config {
+    pub host: String,
+    pub port: u16,
     pub bind_addr: SocketAddr,
+    pub otlp_grpc_port: u16,
     pub otlp_grpc_addr: Option<SocketAddr>,
     pub data_dir: PathBuf,
     pub auth: AuthConfig,
@@ -132,12 +283,14 @@ pub struct Config {
     pub redact_secrets: bool,
     pub redact_pii: bool,
     pub read_only: bool,
+    pub lock_config: bool,
     pub seed_demo: bool,
     pub proxy_upstreams: HashMap<String, String>,
     pub allowed_proxy_hosts: Vec<String>,
     pub cors_origin: Option<String>,
     pub remote: RemoteConfig,
     pub retention: RetentionConfig,
+    pub pull_sources: Vec<RemotePullSource>,
 }
 
 impl Config {
@@ -225,6 +378,14 @@ pub fn split_csv(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rbac_and_oidc_disabled_by_default() {
+        let auth = AuthConfig::default();
+        assert!(!auth.enabled);
+        assert!(!auth.is_enabled());
+        assert!(!auth.oidc_enabled());
+    }
 
     #[test]
     fn resolves_host_and_custom_port() {

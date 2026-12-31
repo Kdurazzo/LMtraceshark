@@ -1,9 +1,9 @@
 apiVersion: v2
 name: traceshark
-description: Wireshark-inspired LLM reasoning trace analyzer with OIDC/RBAC, OTLP/gRPC, cold-tier retention, and tamper-proof immutable ledger storage
+description: Wireshark-inspired LLM reasoning trace analyzer with Web UI Settings, Direct LLM Pullers, optional OIDC/RBAC, OTLP/gRPC, cold-tier retention, and tamper-proof immutable ledger storage
 type: application
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.3.0
+appVersion: "0.3.0"
 keywords:
   - llm
   - observability

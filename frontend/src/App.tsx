@@ -8,6 +8,7 @@ import { DissectorTree } from "./components/DissectorTree";
 import { FilterBar } from "./components/FilterBar";
 import { FlowView } from "./components/FlowView";
 import { PayloadInspector } from "./components/PayloadInspector";
+import { SettingsView } from "./components/SettingsView";
 import { StatisticsView } from "./components/StatisticsView";
 import { type ActiveTab, Toolbar } from "./components/Toolbar";
 import { TraceList } from "./components/TraceList";
@@ -368,6 +369,22 @@ export default function App() {
             }}
           />
         )}
+
+        {activeTab === "settings" && (
+          <SettingsView
+            theme={theme}
+            onThemeChange={setTheme}
+            onSaved={() => {
+              loadMetadata();
+              setAuthVersion((v) => v + 1);
+            }}
+            onPulled={() => {
+              setRefreshTick((t) => t + 1);
+              loadMetadata();
+              runAudit();
+            }}
+          />
+        )}
       </div>
 
       <footer className="statusbar">
@@ -377,8 +394,9 @@ export default function App() {
           {info?.signer_key_id ?? "—"}
         </span>
         <span>
-          Apache-2.0 · {info?.read_only ? "Read-Only Mirror" : "Immutable Append-Only"} · Redaction
-          Secrets:{info?.redact_secrets ? "ON" : "OFF"} PII:{info?.redact_pii ? "ON" : "OFF"}
+          Apache-2.0 · RBAC:{info?.auth_enabled ? "ON" : "OFF"} ·{" "}
+          {info?.read_only ? "Read-Only Mirror" : "Immutable Append-Only"} · Redaction Secrets:
+          {info?.redact_secrets ? "ON" : "OFF"} PII:{info?.redact_pii ? "ON" : "OFF"}
         </span>
       </footer>
     </div>

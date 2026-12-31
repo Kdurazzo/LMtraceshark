@@ -47,6 +47,10 @@ spec:
               value: {{ .Values.config.otlpGrpcPort | quote }}
             - name: TRACESHARK_DATA_DIR
               value: "/data"
+            - name: TRACESHARK_AUTH_ENABLED
+              value: {{ .Values.config.authEnabled | quote }}
+            - name: TRACESHARK_LOCK_CONFIG
+              value: {{ .Values.config.lockConfig | quote }}
             - name: TRACESHARK_MAX_BODY_BYTES
               value: {{ .Values.config.maxBodyBytes | quote }}
             - name: TRACESHARK_REDACT_PII
@@ -69,9 +73,11 @@ spec:
               value: {{ .Values.retention.pruneArchivedSegments | quote }}
             - name: RUST_LOG
               value: {{ .Values.config.logLevel | quote }}
+            {{- if or .Values.oidc.issuer .Values.oidc.jwksUri }}
             {{- if .Values.oidc.issuer }}
             - name: TRACESHARK_OIDC_ISSUER
               value: {{ .Values.oidc.issuer | quote }}
+            {{- end }}
             - name: TRACESHARK_OIDC_ROLE_CLAIM
               value: {{ .Values.oidc.roleClaim | quote }}
             - name: TRACESHARK_OIDC_ADMIN_GROUPS

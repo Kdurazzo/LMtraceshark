@@ -464,6 +464,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = TraceStore::open(dir.path(), true, false, false).unwrap();
         let auth_cfg = AuthConfig {
+            enabled: true,
             collector_token: Some("col-secret".into()),
             analyst_token: Some("ana-secret".into()),
             ..AuthConfig::default()

@@ -7,14 +7,20 @@ import type {
   FilterValidation,
   FlowDetailResponse,
   LedgerVerificationReport,
+  PullExecutionReport,
+  PullersListResponse,
   RemoteStatus,
   RemoteSyncResult,
   RetentionStatus,
+  SanitizedPullSource,
+  SanitizedSettings,
   SealedRecord,
   ServerInfo,
+  SettingsUpdateRequest,
   StatsResponse,
   TraceFlowOverview,
   TraceListResponse,
+  UpsertPullSourceRequest,
 } from "./types";
 
 const TOKEN_STORAGE_KEY = "traceshark_api_token";
@@ -71,7 +77,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(body.error || `HTTP ${res.status}`);
+    throw new Error(body.message || body.error || `HTTP ${res.status}`);
   }
   return res.json() as Promise<T>;
 }
@@ -129,6 +135,39 @@ export const api = {
 
   triggerCompaction: () =>
     fetchJson<CompactionReport>("/api/v1/retention/compact", { method: "POST" }),
+
+  getSettings: () => fetchJson<SanitizedSettings>("/api/v1/settings"),
+
+  updateSettings: (payload: SettingsUpdateRequest) =>
+    fetchJson<SanitizedSettings>("/api/v1/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  listPullers: () => fetchJson<PullersListResponse>("/api/v1/pullers"),
+
+  upsertPuller: (payload: UpsertPullSourceRequest) =>
+    fetchJson<SanitizedPullSource>("/api/v1/pullers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  deletePuller: (id: string) =>
+    fetchJson<{ deleted: string }>(`/api/v1/pullers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  pollPuller: (id: string) =>
+    fetchJson<PullExecutionReport>(`/api/v1/pullers/${encodeURIComponent(id)}/poll`, {
+      method: "POST",
+    }),
+
+  pollAllPullers: () =>
+    fetchJson<{ reports: PullExecutionReport[] }>("/api/v1/pullers/poll-all", {
+      method: "POST",
+    }),
 
   seedDemo: () =>
     fetchJson<{ seeded: number; seqs: number[]; head_hash: string }>("/api/v1/demo/seed", {

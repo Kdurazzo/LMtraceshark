@@ -12,6 +12,7 @@ use crate::security::redact::redact_frame_with_options;
 use index::TraceIndex;
 use ledger::{ColdTierAnchor, ImmutableLedger};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -32,8 +33,8 @@ pub enum StorageError {
 pub struct TraceStore {
     ledger: Arc<ImmutableLedger>,
     index: Arc<TraceIndex>,
-    redact_secrets: bool,
-    redact_pii: bool,
+    redact_secrets: Arc<AtomicBool>,
+    redact_pii: Arc<AtomicBool>,
     tx: broadcast::Sender<SealedRecord>,
 }
 
@@ -52,12 +53,9 @@ impl TraceStore {
             if pub_path.exists() {
                 LedgerSigner::load_public_only(&pub_path)?
             } else if key_path.exists() {
-                // Convert local key to public-only verifier when opened read-only
                 let rw = LedgerSigner::load_or_generate(&key_path)?;
                 LedgerSigner::from_public_hex(&rw.public_key_hex())?
             } else {
-                // Empty local mirror awaiting first remote sync (never creates a private key on disk;
-                // pins the remote collector's Ed25519 public key upon first pull).
                 LedgerSigner::ephemeral_read_only()
             }
         } else {
@@ -67,7 +65,6 @@ impl TraceStore {
         let ledger = ImmutableLedger::open(&data_dir.join("ledger"), &key_dir, signer)?;
         let index = TraceIndex::open(&data_dir.join("index.db"))?;
 
-        // Ensure derived SQLite index is fully caught up with the immutable ledger.
         let indexed_seq = index.max_seq()?;
         let ledger_head = ledger.head_seq();
         if indexed_seq < ledger_head {
@@ -84,10 +81,16 @@ impl TraceStore {
         Ok(Self {
             ledger: Arc::new(ledger),
             index: Arc::new(index),
-            redact_secrets,
-            redact_pii,
+            redact_secrets: Arc::new(AtomicBool::new(redact_secrets)),
+            redact_pii: Arc::new(AtomicBool::new(redact_pii)),
             tx,
         })
+    }
+
+    /// Hot-reload pre-seal redaction toggles from the Settings menu.
+    pub fn set_redaction(&self, secrets: bool, pii: bool) {
+        self.redact_secrets.store(secrets, Ordering::Relaxed);
+        self.redact_pii.store(pii, Ordering::Relaxed);
     }
 
     /// Subscribe to live newly-sealed trace records (for WebSocket streaming).
@@ -106,8 +109,10 @@ impl TraceStore {
             frame.cost_usd = crate::model::estimate_cost_usd(&frame.model, &frame.tokens);
         }
         frame.infer_frame_kind();
-        if self.redact_secrets || self.redact_pii {
-            redact_frame_with_options(&mut frame, self.redact_secrets, self.redact_pii);
+        let do_sec = self.redact_secrets.load(Ordering::Relaxed);
+        let do_pii = self.redact_pii.load(Ordering::Relaxed);
+        if do_sec || do_pii {
+            redact_frame_with_options(&mut frame, do_sec, do_pii);
         }
 
         let sealed = self.ledger.append(frame)?;

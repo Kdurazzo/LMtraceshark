@@ -1,11 +1,12 @@
 // Copyright 2026 Ken@Durazzo.us
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::api::AppState;
+use crate::api::{AppState, AuthHeaderSource};
 use crate::dissector::{self, CaptureContext};
 use crate::model::IngestionSource;
+use crate::storage::remote::check_ssrf_host;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
@@ -23,6 +24,7 @@ pub async fn proxy_handler(
     State(state): State<AppState>,
     method: Method,
     Path((provider, rest)): Path<(String, String)>,
+    auth_src: Option<Extension<AuthHeaderSource>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -35,7 +37,15 @@ pub async fn proxy_handler(
     }
 
     let provider_key = provider.to_ascii_lowercase();
-    let Some(base_upstream) = state.config.proxy_upstreams.get(&provider_key) else {
+    let (base_upstream, allowed_proxy_hosts, cap) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.proxy_upstreams.get(&provider_key).cloned(),
+            cfg.allowed_proxy_hosts.clone(),
+            cfg.max_body_bytes,
+        )
+    };
+    let Some(base_upstream) = base_upstream else {
         return (
             StatusCode::BAD_REQUEST,
             format!("unknown proxy provider '{}'", provider),
@@ -51,14 +61,16 @@ pub async fn proxy_handler(
     let Ok(parsed_url) = Url::parse(&target_str) else {
         return (StatusCode::BAD_REQUEST, "invalid target URL").into_response();
     };
+    if !matches!(parsed_url.scheme(), "http" | "https") {
+        return (StatusCode::FORBIDDEN, "unsupported proxy upstream URL scheme").into_response();
+    }
 
-    // Strict SSRF allowlist validation
+    // Strict SSRF allowlist & cloud-metadata validation
     let host = parsed_url.host_str().unwrap_or("").to_ascii_lowercase();
-    let allowed = state
-        .config
-        .allowed_proxy_hosts
-        .iter()
-        .any(|h| h == &host);
+    if let Err(err) = check_ssrf_host(&host) {
+        return (StatusCode::FORBIDDEN, err).into_response();
+    }
+    let allowed = allowed_proxy_hosts.iter().any(|h| h == &host);
     if !allowed {
         return (
             StatusCode::FORBIDDEN,
@@ -66,6 +78,10 @@ pub async fn proxy_handler(
         )
             .into_response();
     }
+
+    let strip_authorization = auth_src
+        .map(|e| e.0.used_authorization_header)
+        .unwrap_or(false);
 
     let request_json: Option<Value> = serde_json::from_slice(&body).ok();
     let trace_id_hint = header_str(&headers, "x-traceshark-trace-id");
@@ -80,22 +96,25 @@ pub async fn proxy_handler(
         .unwrap_or(reqwest::Method::POST);
     let mut outbound = state.http_client.request(reqwest_method, parsed_url.clone());
 
-    // Forward safe headers + provider auth headers directly to upstream (never persisted!)
+    // Forward safe headers + provider auth headers directly to upstream (never persisted,
+    // and never forward Authorization if it carried TraceShark's own RBAC token / OIDC JWT).
     for (name, val) in &headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "host"
-                | "content-length"
-                | "connection"
-                | "transfer-encoding"
-                | "x-traceshark-token"
-                | "x-traceshark-trace-id"
-                | "x-traceshark-span-id"
-                | "x-traceshark-parent-span-id"
-                | "x-traceshark-agent"
-                | "x-traceshark-source-host"
-        ) {
+        if (strip_authorization && lower == "authorization")
+            || matches!(
+                lower.as_str(),
+                "host"
+                    | "content-length"
+                    | "connection"
+                    | "transfer-encoding"
+                    | "x-traceshark-token"
+                    | "x-traceshark-trace-id"
+                    | "x-traceshark-span-id"
+                    | "x-traceshark-parent-span-id"
+                    | "x-traceshark-agent"
+                    | "x-traceshark-source-host"
+            )
+        {
             continue;
         }
         if let Ok(v) = val.to_str() {
@@ -127,7 +146,6 @@ pub async fn proxy_handler(
     let mut buf = Vec::new();
     let mut ttft_ms: Option<u64> = None;
     let mut stream = upstream_resp.bytes_stream();
-    let cap = state.config.max_body_bytes;
     while let Some(chunk_res) = stream.next().await {
         match chunk_res {
             Ok(chunk) => {

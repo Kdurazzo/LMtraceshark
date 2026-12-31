@@ -11,7 +11,7 @@ This guide walks through inspecting, filtering, following, analyzing, and auditi
    make run-demo
    ```
 2. Open **http://127.0.0.1:9740**.
-3. If `TRACESHARK_API_TOKEN` is enabled on the server, TraceShark displays a clean session-scoped Bearer token login screen (stored strictly in browser `sessionStorage` for the active tab, with a **Lock** button in the top toolbar).
+3. **RBAC & OIDC is OFF by default** (`TRACESHARK_AUTH_ENABLED=false`) so you land straight in the Trace Inspector. Once you enable authentication (via **Settings -> RBAC & OIDC Auth** or `--auth-enabled`), TraceShark displays a clean session-scoped login screen (credentials stored strictly in browser `sessionStorage` for the active tab, with a **Lock** button in the top toolbar).
 4. You will immediately see captured reasoning frames spanning **Anthropic Claude**, **OpenAI o3 / o3-mini**, **Google Gemini 2.5 Pro**, **DeepSeek R1**, **local Ollama Qwen3**, and **OpenTelemetry GenAI**.
 5. You can append another batch of realistic multi-LLM flows anytime by clicking **+ Demo Flows** in the top toolbar (hidden automatically in `--read-only` local mirror mode).
 
@@ -90,3 +90,20 @@ Switch to the **Capture, Sync & Audit** tab:
 - **Remote Storage & Local Analysis Sync**: Click **Push to Remote S3**, **Pull from Remote S3**, or **Pull from Remote Collector** to replicate immutable `.tslog` segments to/from remote storage while verifying signatures locally. See [REMOTE_STORAGE_AND_LOCAL_ANALYSIS.md](REMOTE_STORAGE_AND_LOCAL_ANALYSIS.md).
 - **Trace Importer Studio**: Paste raw Anthropic, OpenAI, Gemini, DeepSeek, Ollama, or OTLP JSON/NDJSON payloads—or click one of the sample buttons to test live dissection and sealing immediately.
 - **Live Capture Quick-Connect**: Copy the **Streaming Reverse Proxy Tap**, **Native OTLP/gRPC (`:4317`)**, or **OpenTelemetry OTLP/HTTP** environment variables to start capturing live traffic.
+
+---
+
+## 7. Configuring TraceShark Live (Settings Tab)
+
+Switch to the **Settings** tab (backed by `/api/v1/settings`) to manage TraceShark without editing config files or restarting the server. Changes save atomically to `<data_dir>/settings.json` with restrictive `0600` permissions, and secret fields are never sent back to the browser (`*_configured` indicators only).
+
+The **Settings** tab is organized into **6 sections**:
+
+1. **General & Network**: View or edit listen host/port (default `9740`), OTLP/gRPC port (default `4317`), read-only mode, and demo seeding. Network bind/port changes save cleanly and display a **Restart Required** banner.
+2. **RBAC & OIDC Auth**: Master **RBAC & OIDC Enforcement** toggle (**OFF by default**), static role-scoped tokens (`Admin`, `Collector`, `Analyst`, `Auditor`), and OIDC Issuer/Audience/JWKS URI/Role Claim/Group mappings. A built-in **lockout-prevention guardrail** refuses enabling RBAC unless at least an Admin token or OIDC Issuer/JWKS URI is configured. Changes hot-reload immediately with zero restart.
+3. **Privacy & Redaction**: Toggle pre-seal Secret redaction and optional PII redaction (`--redact-pii`) live without restarting.
+4. **Direct LLM Pullers**: Add, edit, delete, or trigger on-demand polls (**Poll Now** / **Poll All**) for the 6 zero-inbound-port outbound HTTPS connectors (`openai_stored_completions`, `litellm_logs`, `langfuse`, `langsmith`, `gateway_http`, `generic_http`). Inspect cursor/watermark status and recent poll counts while saved credentials stay masked on the server.
+5. **Remote Archive & Mirror**: Configure S3/WORM archival (`endpoint`, `bucket`, `region`, `prefix`, credentials, auto-push interval) and Remote Collector mirroring (`url`, token, pull interval) with instant hot-reload.
+6. **Proxy & Retention**: Manage reverse-proxy upstreams, the SSRF allowlist (`TRACESHARK_ALLOWED_PROXY_HOSTS`), hot retention days/record caps, compaction interval, S3 cold-tier archival, and archived segment pruning—all hot-reloaded live.
+
+> **GitOps / Locked Configuration Mode**: If the server was started with `--lock-config` (`TRACESHARK_LOCK_CONFIG=true`), the **Settings** tab displays a read-only lock banner and all configuration stays strictly controlled by CLI flags, ConfigMaps, and Secrets.

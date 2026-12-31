@@ -8,10 +8,14 @@ data:
   TRACESHARK_PORT: "9740"
   TRACESHARK_OTLP_GRPC_PORT: "4317"
   TRACESHARK_DATA_DIR: "/data"
+  # RBAC / OIDC enforcement is OFF by default (enable in Settings UI or set "true" with Admin token / OIDC):
+  TRACESHARK_AUTH_ENABLED: "false"
+  # Set "true" in GitOps/production environments to make Web UI Settings read-only and ignore /data/settings.json:
+  TRACESHARK_LOCK_CONFIG: "false"
   TRACESHARK_MAX_BODY_BYTES: "16777216"
   TRACESHARK_REDACT_PII: "false"
   TRACESHARK_ALLOWED_PROXY_HOSTS: "api.openai.com,api.anthropic.com,generativelanguage.googleapis.com,api.deepseek.com"
-  # Multi-user OIDC / RBAC (uncomment to enable OIDC JWT verification):
+  # Multi-user OIDC / RBAC (configure below + set TRACESHARK_AUTH_ENABLED: "true" to enforce):
   # TRACESHARK_OIDC_ISSUER: "https://idp.example.com"
   # TRACESHARK_OIDC_AUDIENCE: "traceshark"
   # TRACESHARK_OIDC_ROLE_CLAIM: "roles"

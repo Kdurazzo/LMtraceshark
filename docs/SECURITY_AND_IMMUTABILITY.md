@@ -16,8 +16,11 @@ All authoritative trace data is stored in sequential, append-only NDJSON segment
 │   ├── ledger.key          # Ed25519 private signing seed (chmod 0600, or injected via TRACESHARK_SIGNING_KEY_HEX)
 │   └── ledger.key.pub      # Ed25519 public verifying key (share freely with external auditors)
 ├── ledger/
+│   ├── anchor.json         # Optional Ed25519-signed Cold-Tier Continuity Anchor for retired cold segments
 │   ├── segment-000001.tslog  # Authoritative immutable ledger (rolls cleanly at 64 MiB)
 │   └── segment-000002.tslog
+├── settings.json           # Runtime Web UI settings persisted atomically (chmod 0600; ignored when --lock-config is set)
+├── puller_state.json       # Direct LLM Puller cursors & bounded ID dedup state (chmod 0600)
 └── index.db                # Derived SQLite WAL index (cache only; deterministically rebuildable)
 ```
 
@@ -31,7 +34,7 @@ All authoritative trace data is stored in sequential, append-only NDJSON segment
    ```
 4. **Ed25519 Digital Signature**: The active Ed25519 signing key (`ed25519-dalek`) signs `record_hash`, producing a 64-byte detached signature stored alongside `signer_key_id`.
 5. **Durable Append-Only Write**: The sealed JSON line is written using `O_APPEND`, flushed, and committed with `sync_data()` (`fsync`) before returning success to the caller.
-6. **Zero Mutation Surface**: TraceShark exposes **no `DELETE`, `PUT`, or `PATCH` endpoints** and implements no ledger truncation or record modification code paths.
+6. **Zero Ledger Mutation Surface**: TraceShark exposes **no `UPDATE`, `PUT`, `PATCH`, or `DELETE` endpoints for sealed ledger records** and implements no ledger truncation or record modification code paths. Administrative configuration endpoints (`/api/v1/settings`, `/api/v1/pullers/*`) manage runtime configuration and puller definitions only—never captured trace records.
 
 ### Tamper Detection & Offline Verification
 
@@ -54,7 +57,7 @@ traceshark --data-dir /data verify --json
 
 ## 2. Pre-Seal Secret & Optional PII Redaction
 
-By default (`redact_secrets = true`), TraceShark scrubs sensitive credentials *before* hashing so secrets never enter the immutable log:
+By default (`redact_secrets = true`), TraceShark scrubs sensitive credentials *before* hashing so secrets never enter the immutable log (both Secret and PII redaction toggles hot-reload live via **Settings -> Privacy & Redaction**):
 
 - **Provider API Keys**: Anthropic (`sk-ant-...`), OpenAI (`sk-...`, `sk-proj-...`), Google (`AIza...`), GitHub (`ghp_...`, `gho_...`, `ghs_...`), AWS (`AKIA...`)
 - **Tokens & Keys**: `Bearer <token>`, JWTs (`eyJ...`), PEM `-----BEGIN ... PRIVATE KEY-----` blocks
@@ -70,11 +73,12 @@ Every scrubbing event increments `frame.redaction_count`, which you can filter w
 | Layer | Control Implemented |
 | --- | --- |
 | **Memory Safety** | 100% safe Rust core (`serde_json`, linear-time ReDoS-proof `regex`, pure-Rust `rustls`, `tonic`/`prost`) |
-| **Multi-User OIDC & RBAC** | Asymmetric-only JWT allowlist (`RS*`, `ES*`, `EdDSA` — blocks `none` & `HS*` confusion); OIDC Discovery + JWKS caching with 15s `kid`-miss cooldown (prevents IdP DoS); fail-closed 4-role RBAC (`Admin`, `Collector`, `Analyst`, `Auditor`) enforced across HTTP, WebSocket, Proxy, and OTLP/gRPC |
+| **Opt-In Multi-User OIDC & RBAC** | Disabled by default (`TRACESHARK_AUTH_ENABLED=false`) for smooth onboarding; toggleable live via Settings UI or `--auth-enabled` with a **lockout-prevention guardrail** (refuses enabling unless Admin token or OIDC Issuer/JWKS URI is set). Asymmetric-only JWT allowlist (`RS*`, `ES*`, `EdDSA` — blocks `none` & `HS*` confusion); OIDC Discovery + JWKS caching with 15s `kid`-miss cooldown; fail-closed 4-role RBAC (`Admin`, `Collector`, `Analyst`, `Auditor`) across HTTP, WebSocket, Proxy, and OTLP/gRPC |
+| **Secret-Safe Settings & GitOps Lock** | Runtime settings persist atomically to `<data_dir>/settings.json` (`0600`) and puller state to `puller_state.json` (`0600`). `GET /api/v1/settings` and `GET /api/v1/pullers` never return raw tokens or API keys (`*_configured: true/false` only). `--lock-config` (`TRACESHARK_LOCK_CONFIG=true`) makes Settings strictly read-only and ignores `settings.json` |
 | **Cold-Tier Continuity Anchors** | Retiring archived cold `.tslog` segments writes an atomic Ed25519-signed `ledger/anchor.json` verified on every audit; deleting or forging `anchor.json` immediately fails `traceshark verify`; safety guard blocks pruning unarchived segments |
 | **Remote Mirror Key Separation** | `--read-only` local analyzer never creates or stores a private signing key on disk; pins remote Ed25519 `ledger.key.pub` and rejects key substitution |
-| **Remote Transport & Path Safety** | Enforces HTTPS on non-loopback S3/collector/OIDC endpoints (unless explicitly opted out) and validates remote segment names strictly against `^segment-\d{6}\.tslog$` |
-| **SSRF Prevention** | Reverse proxy validates target hostnames against `TRACESHARK_ALLOWED_PROXY_HOSTS` and strips `X-TraceShark-Token` before forwarding upstream |
+| **Remote Transport & Path Safety** | Enforces HTTPS on non-loopback S3/collector/OIDC/puller endpoints (unless explicitly opted out) and validates remote segment names strictly against `^segment-\d{6}\.tslog$` |
+| **SSRF & Cloud-Metadata Protection** | Reverse proxy validates target hostnames against `TRACESHARK_ALLOWED_PROXY_HOSTS` and strips `X-TraceShark-Token`. Direct LLM Pullers unconditionally block cloud instance metadata and unsafe link-local targets (`169.254.169.254`, `100.100.100.200`, `metadata.google.internal`, `metadata.goog`, `metadata.azure.com`, `instance-data`, IPv4/IPv6 link-local, IPv4-mapped IPv6, and unspecified/multicast addresses) |
 | **Authentication & Session Safety** | Constant-time token verification (`subtle::ConstantTimeEq`); `?token=` query auth strictly limited to `/api/v1/ws` (rejected on REST routes); Web UI stores session credential in `sessionStorage` only |
 | **Export Hardening** | CSV exports neutralize leading spreadsheet formula characters (`=`, `+`, `-`, `@`) to prevent CSV formula injection |
 | **DoS Limits** | Bounded HTTP & OTLP/gRPC message size (`TRACESHARK_MAX_BODY_BYTES`, default 16 MiB), 5,000-span cap per OTLP/gRPC request, and 120s upstream timeout |
@@ -85,6 +89,8 @@ Every scrubbing event increments `frame.redaction_count`, which you can filter w
 
 ## 4. RBAC Permission Matrix
 
+> **Default Posture**: RBAC & OIDC enforcement is **OFF by default** (`TRACESHARK_AUTH_ENABLED=false`). Enable it anytime in **Settings -> RBAC & OIDC Auth** or at startup via `--auth-enabled` (`TRACESHARK_AUTH_ENABLED=true`) once an Admin token or OIDC Issuer/JWKS URI is configured.
+
 | Capability / Endpoint | `Admin` | `Collector` | `Analyst` | `Auditor` |
 | --- | :---: | :---: | :---: | :---: |
 | `/healthz`, `/readyz` | Public | Public | Public | Public |
@@ -93,4 +99,4 @@ Every scrubbing event increments `frame.redaction_count`, which you can filter w
 | `/api/v1/ledger/verify`, `/api/v1/ledger/pubkey`, `/api/v1/ledger/export` | ✅ | ❌ | ✅ | ✅ |
 | `/api/v1/ingest`, `/otlp/v1/traces`, OTLP/gRPC (`:4317`), `/proxy/*`, `/api/v1/remote/push` | ✅ | ✅ | ❌ | ❌ |
 | `/api/v1/remote/pull` | ✅ | ❌ | ✅ | ❌ |
-| `/api/v1/retention/compact`, `/api/v1/demo/seed` | ✅ | ❌ | ❌ | ❌ |
+| `/api/v1/settings`, `/api/v1/pullers*`, `/api/v1/retention/compact`, `/api/v1/demo/seed` | ✅ | ❌ | ❌ | ❌ |

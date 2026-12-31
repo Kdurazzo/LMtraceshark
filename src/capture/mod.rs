@@ -4,3 +4,4 @@
 pub mod demo;
 pub mod otlp_grpc;
 pub mod proxy;
+pub mod remote_puller;

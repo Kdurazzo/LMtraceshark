@@ -69,14 +69,18 @@ impl LedgerSigner {
 
         let signing_key = SigningKey::generate(&mut OsRng);
         let secret_hex = hex::encode(signing_key.to_bytes());
-        fs::write(key_path, format!("{}\n", secret_hex))?;
-
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(key_path)?.permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(key_path, perms)?;
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(key_path)?;
+            f.write_all(format!("{}\n", secret_hex).as_bytes())?;
+            f.sync_all()?;
         }
 
         let verifying_key = signing_key.verifying_key();

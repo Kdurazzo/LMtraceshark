@@ -17,7 +17,7 @@ spec:
         - protocol: TCP
           port: 4317
   egress:
-    # DNS resolution + HTTPS egress to upstream LLM APIs, OIDC JWKS, and remote S3 storage
+    # DNS resolution + HTTPS egress for upstream LLM proxy, Direct LLM Pullers (zero inbound ports), OIDC JWKS, and remote S3 storage
     - ports:
         - protocol: UDP
           port: 53

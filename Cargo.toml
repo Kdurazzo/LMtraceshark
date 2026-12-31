@@ -1,6 +1,6 @@
 [package]
 name = "traceshark"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.82"
 description = "Wireshark-inspired LLM reasoning trace analyzer with OIDC/RBAC, OTLP/gRPC, cold-tier retention, and tamper-proof immutable ledger storage"

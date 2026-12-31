@@ -1,6 +1,6 @@
 image:
   repository: traceshark
-  tag: "0.2.0"
+  tag: "0.3.0"
   pullPolicy: IfNotPresent
 
 service:
@@ -15,6 +15,10 @@ persistence:
 config:
   port: 9740
   otlpGrpcPort: 4317
+  # RBAC / OIDC enforcement is OFF by default; enable in Settings UI or set true with credentials/OIDC
+  authEnabled: false
+  # Set true in GitOps environments to make Web UI Settings read-only and ignore /data/settings.json
+  lockConfig: false
   maxBodyBytes: 16777216
   redactPii: false
   readOnly: false

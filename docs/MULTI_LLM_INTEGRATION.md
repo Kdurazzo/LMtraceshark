@@ -28,7 +28,7 @@ Attach optional HTTP headers so TraceShark stitches calls across Anthropic, Open
 - `X-TraceShark-Span-Id`: Current span ID
 - `X-TraceShark-Parent-Span-Id`: Parent span ID for waterfall nesting
 - `X-TraceShark-Agent`: Logical agent name (e.g. `sre-orchestrator`)
-- `X-TraceShark-Token`: Required only when `TRACESHARK_API_TOKEN` is enabled (stripped before forwarding upstream!)
+- `X-TraceShark-Token`: Required only when RBAC/OIDC (`TRACESHARK_AUTH_ENABLED=true`) is enabled (stripped before forwarding upstream!)
 
 ### OpenAI SDK Example (Python / TypeScript)
 
@@ -142,4 +142,60 @@ curl -X POST "http://127.0.0.1:9740/api/v1/ingest?provider=anthropic&trace_id=tr
 
 ```bash
 traceshark --data-dir ./data ingest ./export.jsonl --trace-id trace-audit-2026
+```
+
+---
+
+## Ingestion Mode 4: Direct LLM Remote Log Pullers (Zero-Inbound-Port Outbound HTTPS)
+
+When you cannot (or prefer not to) expose inbound ports, webhooks, or a reverse proxy—such as running TraceShark on a developer laptop, inside Docker, or inside a private Kubernetes pod—**Direct LLM Remote Log Pullers** pull reasoning traces directly from remote LLM APIs, observability platforms, and gateways over **outbound HTTPS (`:443`)**.
+
+### Supported Connectors
+
+| Connector Type | Target Platform / Protocol |
+| --- | --- |
+| `openai_stored_completions` | OpenAI Stored Completions & Responses API |
+| `litellm_logs` | LiteLLM Proxy / Gateway Spend & Request Logs |
+| `langfuse` | Langfuse Public Traces API |
+| `langsmith` | LangSmith Runs API |
+| `gateway_http` | vLLM / Ollama / OpenAI-compatible HTTP gateways |
+| `generic_http` | Generic HTTPS JSON, NDJSON, or OTLP feeds |
+
+### Incremental Cursors, Deduplication & SSRF Protection
+
+- **Watermark & Deduplication Persistence**: Cursor checkpoints and bounded ID deduplication sets are persisted atomically to `<data_dir>/puller_state.json` (mode `0600`) so restarts and overlapping polls never duplicate already-sealed traces.
+- **Unconditional SSRF & Cloud-Metadata Blocking**: HTTPS is enforced on all non-loopback hosts by default, and cloud instance metadata targets (`169.254.169.254`, `100.100.100.200`, `metadata.google.internal`, `metadata.goog`, `metadata.azure.com`, `instance-data`, IPv4/IPv6 link-local, IPv4-mapped IPv6, and unspecified/multicast addresses) are unconditionally blocked.
+- **Secret-Safe Management**: `GET /api/v1/pullers` never exposes saved API keys or tokens—only `*_configured: true/false` status indicators.
+
+### Configure via Web UI, REST API, or CLI
+
+Configure and hot-reload pullers live in **Settings -> Direct LLM Pullers**, or manage them programmatically via REST and CLI:
+
+```bash
+# List configured pullers (secret-safe: never echoes raw tokens/keys)
+curl -s http://127.0.0.1:9740/api/v1/pullers
+
+# Create or update a puller (hot-reloaded immediately)
+curl -X POST http://127.0.0.1:9740/api/v1/pullers \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "openai-prod",
+    "name": "OpenAI Stored Completions",
+    "kind": "openai_stored_completions",
+    "endpoint": "https://api.openai.com/v1/chat/completions",
+    "api_key": "'"$OPENAI_API_KEY"'",
+    "poll_interval_secs": 60,
+    "enabled": true
+  }'
+
+# Trigger an immediate poll for one puller or all enabled pullers
+curl -X POST http://127.0.0.1:9740/api/v1/pullers/openai-prod/poll
+curl -X POST http://127.0.0.1:9740/api/v1/pullers/poll-all
+
+# Remove a puller definition (never modifies or deletes already-sealed ledger records)
+curl -X DELETE http://127.0.0.1:9740/api/v1/pullers/openai-prod
+
+# CLI on-demand pull (all enabled sources or a specific source ID)
+traceshark --data-dir ./data pull --all
+traceshark --data-dir ./data pull --source openai-prod
 ```
